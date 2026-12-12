@@ -10,6 +10,8 @@
 """
 
 import sys
+import hashlib
+from copy import deepcopy
 from statistics import median
 from wechat.screenshot import ScreenCapture
 from wechat.ocr import OCRReader
@@ -30,27 +32,42 @@ class ContactList:
         self._ocr = OCRReader()
         self._window_rect: dict | None = None
         self._contacts: dict[str, dict] = {}  # name → {y, preview}
+        self._frame_key = None
 
     def set_window_rect(self, rect: dict):
         self._window_rect = rect
 
     # ========== 扫描 ==========
 
-    def scan(self) -> dict[str, dict]:
+    def scan(self, image=None, *, use_cache: bool = True) -> dict[str, dict]:
         """扫描联系人列表，返回 {name: {y, preview}}"""
-        img = self._capture_sidebar()
+        img = image if image is not None else self._capture_sidebar()
         if img is None:
+            self._frame_key = None
+            self._contacts = {}
             return {}
 
-        ocr_raw = self._ocr.ocr(img)
-        if isinstance(ocr_raw, tuple):
-            ocr_raw = ocr_raw[0]
-        if not ocr_raw:
+        # Full sidebar hash preserves small preview/name changes and red badges.
+        key = (img.size, hashlib.sha1(img.tobytes()).digest())
+        if use_cache and key == self._frame_key:
+            return deepcopy(self._contacts)
+        ocr_raw = self._ocr.recognize_with_boxes_image(img)
+        if getattr(self._ocr, "last_error", None) is not None:
+            self._frame_key = None
+            self._contacts = {}
             return {}
 
         items = self._extract_items(ocr_raw)
+        # Existing row geometry is calibrated for a 380px sidebar at 150% DPI.
+        scale = img.width / 380.0
+        if scale != 1:
+            items = [dict(item, **{k: item[k] / scale for k in ("x", "y", "w", "h")})
+                     for item in items]
         self._contacts = self._merge_rows(items)
-        return self._contacts
+        for info in self._contacts.values():
+            info["y"] *= scale
+        self._frame_key = key
+        return deepcopy(self._contacts)
 
     def get_contact(self, name: str) -> dict | None:
         """获取指定联系人的信息"""
@@ -143,7 +160,7 @@ class ContactList:
         contacts = {}
         for index, anchor in enumerate(anchors):
             name = anchor["text"].strip()
-            if len(name) < 2 or name.isdigit():
+            if not name or name.isdigit():
                 name = f"会话_{index + 1}"
             preview_parts = [
                 item["text"] for item in text_items

@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sys
+from context.contact_policy import ContactPolicyStore
 
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -23,6 +24,7 @@ def _has_cjk(text: str) -> bool:
 class TitleNameValidator:
     """微信标题栏 / 侧边栏联系人名称校验"""
 
+    RE_GROUP_SUFFIX = re.compile(r"[（(]\d+[)）]$")
     RE_PURE_TIME = re.compile(r"^(\d{1,2}:\d{2})(:\d{2})?$")
     RE_TIME_IN_TEXT = re.compile(r"\d{1,2}:\d{2}")
     RE_WEEKDAY = re.compile(r"^星期[一二三四五六日天]")
@@ -51,6 +53,7 @@ class TitleNameValidator:
         if not os.path.isabs(storage_dir):
             storage_dir = os.path.join(base, storage_dir)
         self.storage_dir = storage_dir
+        self._policy_store = ContactPolicyStore(storage_dir)
         self._known_names: set[str] = set()
         self._reload_known()
 
@@ -91,13 +94,24 @@ class TitleNameValidator:
         return name.strip() in self._known_names
 
     def is_auto_reply_allowed(self, name: str) -> bool:
-        """是否允许对该联系人自动回复"""
+        """Legacy eligibility gate, also used before draft generation.
+
+        Sending mode and group defaults belong to effective_action after the
+        friend ID is resolved; rejecting drafts here would swallow unread chats.
+        """
         name = (name or "").strip()
         if not name:
             return False
-        if name in self.NO_AUTO_REPLY:
+        try:
+            if self._policy_store.get_contact_policy(name, name)["is_blacklisted"]:
+                return False
+        except (OSError, ValueError, TypeError):
             return False
         return self.validate(name)[0]
+
+    @staticmethod
+    def is_group_chat(name: str) -> bool:
+        return ContactPolicyStore.is_group_chat(name)
 
     def validate(self, name: str) -> tuple[bool, str]:
         """
@@ -110,6 +124,8 @@ class TitleNameValidator:
         if not name:
             return False, "empty"
 
+        if name in self._known_names:
+            return True, "known"
         if len(name) < 2:
             return False, "too_short"
         if len(name) > 24:
@@ -141,7 +157,10 @@ class TitleNameValidator:
             return False, "weekday_time"
 
         # 括号/标点垃圾，如「复历史）」
-        if self.RE_UNBALANCED.match(name):
+        # WeChat exposes emoji as [标签] in accessible names. A wrapped
+        # remark followed by those labels is not a stray bracket fragment.
+        wrapped_remark = re.fullmatch(r"（[^（）]{1,32}）(?:\[[^\[\]]{1,12}\])+", name)
+        if self.RE_UNBALANCED.match(name) and not wrapped_remark:
             return False, "punctuation_garbage"
         if name.count("）") + name.count(")") != name.count("（") + name.count("("):
             if re.search(r"[）)]$", name) and not re.search(r"[（(]", name):
@@ -181,7 +200,8 @@ class TitleNameValidator:
                 cleaned.append(name)
         if not cleaned:
             return ""
-        return max(cleaned, key=len)
+        known = [name for name in cleaned if name in self._known_names]
+        return max(known or cleaned, key=len)
 
 
 # 模块级单例，供 listener / resolver 快速使用

@@ -4,6 +4,8 @@
 """
 
 import sys
+import os
+import json
 import pygetwindow as gw
 from pywinauto import Desktop
 
@@ -30,89 +32,84 @@ class WeChatWindow:
             window_title: 微信窗口标题关键词，默认 "微信"
         """
         self.window_title = window_title
+        self.find_error = ""
         self._window = None          # pygetwindow 窗口对象
         self._uia_window = None      # pywinauto UIA 窗口对象
 
-    def _is_wechat_window(self, title: str) -> bool:
-        """
-        判断窗口标题是否为微信窗口
+    def _matches(self, window):
+        import psutil
+        import win32process
+        import pywintypes
+        try:
+            if (window.title or "").strip() not in {"微信", "WeChat", "Weixin", self.window_title}:
+                return False
+            _, pid = win32process.GetWindowThreadProcessId(window._hWnd)
+            return psutil.Process(pid).name().lower() in {"wechat.exe", "weixin.exe"}
+        except (OSError, psutil.Error, pywintypes.error, RuntimeError, AttributeError):
+            return False
 
-        避免误匹配到包含 "WeChat" 的开发工具窗口
-        （如 "WeChat-AI-Agent"、VSCode、终端等）。
+    def find(self):
+        try:
+            matches = [win for win in gw.getAllWindows() if self._matches(win)]
+        except Exception as exc:
+            self._window = self._uia_window = None
+            self.find_error = str(exc)
+            return False
+        self._window = matches[0] if len(matches) == 1 else None
+        self._uia_window = None
+        self.find_error = ("检测到多个微信主窗口，请只保留需要操作的窗口再重试" if matches else "未检测到微信主窗口，请先打开并登录微信") if not self._window else ""
+        if self._window and os.getenv("WECHAT_VERBOSE_CAPTURE", "0") == "1":
+            print(f"已识别微信主窗口：{self._window.title}")
+        return self._window is not None
 
-        Args:
-            title: 窗口标题
-
-        Returns:
-            bool: 是否为微信窗口
-        """
-        # 开发工具黑名单：这些窗口可能包含 "WeChat" 但不是微信
-        DEV_KEYWORDS = [
-            "Visual Studio Code", "VS Code", "Visual Studio",
-            "Terminal", "终端", "PowerShell", "Cmd",
-            "Chrome", "Edge", "Firefox",
-        ]
-
-        # 中文版微信：标题为 "微信" 或以 "微信" 开头
-        if title == "微信" or title.startswith("微信"):
-            return True
-
-        # 英文版微信：标题为 "WeChat" 或以 "WeChat" 开头
-        # 但要排除 "WeChat-AI-Agent" 这类项目名称
-        if title == "WeChat" or title.startswith("WeChat "):
-            return True
-
-        # 如果标题包含 "WeChat"（如 "WeChat (3.9.9)"），排除开发工具
-        if "WeChat" in title:
-            for dev_kw in DEV_KEYWORDS:
-                if dev_kw in title:
-                    return False
-            # 进一步检查：微信窗口标题通常较短
-            if len(title) <= 30:
+    def ensure_connected(self) -> bool:
+        """Validate the process/handle and reconnect after a restart."""
+        try:
+            if self._window is not None and self._matches(self._window):
                 return True
+        except Exception:
+            pass
+        self._window = self._uia_window = None
+        return self.find()
 
-        return False
-
-    def find(self) -> bool:
-        """
-        检测当前运行中的微信窗口，列出所有窗口标题。
-
-        遍历所有可见窗口，匹配包含 "微信" 或 "WeChat" 的标题。
-        找到后将窗口对象缓存到 self._window。
-
-        Returns:
-            bool: 是否找到微信窗口
-        """
-        print("\n" + "=" * 60)
-        print("正在检测所有运行中的窗口...")
-        print("=" * 60)
-
-        # 获取所有窗口并打印标题
-        all_windows = gw.getAllWindows()
-        found_wechat = False
-
-        for i, win in enumerate(all_windows):
-            title = win.title.strip()
-            if title:  # 只输出有标题的窗口
-                # 过滤不可打印字符，避免编码崩溃
-                safe_title = title.encode("utf-8", errors="replace").decode("utf-8", errors="replace")
-                print(f"  [{i}] {safe_title}")
-                # 检查是否是微信窗口
-                if not found_wechat and self._is_wechat_window(title):
-                    self._window = win
-                    found_wechat = True
-
-        print("=" * 60)
-
-        if found_wechat:
-            print(f"✅ 检测到微信窗口: \"{self._window.title}\"")
-        else:
-            print("❌ 未检测到微信，请启动微信后再运行")
-            # 列出可能的窗口供排查
-            print("\n提示: 请确认微信窗口标题包含 '微信' 或 'WeChat'")
-            print("如果微信是英文版，请使用: WeChatWindow(window_title='WeChat')")
-
-        return found_wechat
+    def get_health(self, chat_region_path: str | None = None) -> dict:
+        path = os.path.abspath(chat_region_path or os.path.join(os.path.dirname(__file__), "..", "config", "chat_region.json"))
+        running = self.ensure_connected()
+        rect = self.get_rectangle() if running else None
+        calibration = {"exists": os.path.isfile(path), "path": path,
+                       "saved_window_size": None, "size_matches": None, "region": None}
+        error = self.find_error if not running else ""
+        if running and (not rect or rect.get("width", 0) <= 0 or rect.get("height", 0) <= 0):
+            error = "Unable to read window rectangle"
+            rect = None
+        if calibration["exists"]:
+            try:
+                with open(path, encoding="utf-8") as stream:
+                    data = json.load(stream)
+                region = {k: data[k] for k in ("left", "top", "right", "bottom")}
+                if any(isinstance(v, bool) or not isinstance(v, (float, int)) for v in region.values()):
+                    raise ValueError("invalid calibration coordinates")
+                if region["right"] <= region["left"] or region["bottom"] <= region["top"]:
+                    raise ValueError("invalid calibration rectangle")
+                calibration["region"] = region
+                saved = data.get("window_size")
+                if isinstance(saved, str):
+                    saved = [int(v) for v in saved.lower().split("x")]
+                if saved is not None:
+                    if not isinstance(saved, (list, tuple)) or len(saved) != 2 or any(isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0 for v in saved):
+                        raise ValueError("invalid saved window size")
+                    calibration["saved_window_size"] = list(saved)
+                    from config.settings import valid_message_region
+                    calibration["region_valid"] = valid_message_region(region, *saved)
+                    if rect:
+                        calibration["size_matches"] = list(saved) == [rect["width"], rect["height"]]
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                error = f"{error}; calibration: {exc}".lstrip("; ")
+        try:
+            title = self._window.title if running and self._window else ""
+        except Exception:
+            title = ""
+        return {"running": running, "title": title, "rect": rect, "error": error, "calibration": calibration}
 
     # ========== 窗口激活 ==========
 
@@ -125,19 +122,29 @@ class WeChatWindow:
         Returns:
             bool: 是否成功激活
         """
-        if self._window is None:
-            print("❌ 请先调用 find() 找到微信窗口")
+        if not self.ensure_connected():
+            print("窗口身份已变化，请重新识别微信")
             return False
 
         try:
+            if self._window.isActive:
+                return True
             # 如果窗口最小化，先恢复
             if self._window.isMinimized:
                 self._window.restore()
             self._window.activate()
-            print(f"✅ 已激活微信窗口: \"{self._window.title}\"")
+            if os.getenv("WECHAT_VERBOSE_CAPTURE", "0") == "1":
+                print(f"✅ 已激活微信窗口: \"{self._window.title}\"")
             return True
         except Exception as e:
-            print(f"❌ 激活窗口失败: {e}")
+            # Windows can deny foreground changes, or report error 0 after
+            # activation. Only the actual foreground handle counts as success.
+            try:
+                if self._window.isActive and not self._window.isMinimized:
+                    return True
+            except Exception:
+                pass
+            print("微信未在前台，无法使用截图或键盘操作")
             return False
 
     # ========== UI 控件树 ==========
@@ -163,7 +170,7 @@ class WeChatWindow:
         try:
             # 使用 UIA backend 连接到微信窗口
             desktop = Desktop(backend="uia")
-            wechat_uia = desktop.window(title=self._window.title)
+            wechat_uia = desktop.window(handle=self._window._hWnd)
 
             # 等待窗口就绪
             wechat_uia.wait("exists", timeout=5)
@@ -243,11 +250,8 @@ class WeChatWindow:
             }
             如果窗口未找到，所有值为 0
         """
-        if self._window is None:
-            # 尝试静默查找
-            if not self.is_running():
-                print("❌ 请先调用 find() 找到微信窗口")
-                return {"left": 0, "top": 0, "right": 0, "bottom": 0, "width": 0, "height": 0}
+        if not self.ensure_connected():
+            return {"left": 0, "top": 0, "right": 0, "bottom": 0, "width": 0, "height": 0}
 
         try:
             # 确保窗口不是最小化状态（否则坐标可能不准确）
@@ -261,9 +265,8 @@ class WeChatWindow:
             width = self._window.width
             height = self._window.height
 
-            print(f"📐 微信窗口坐标:")
-            print(f"   left={left}, top={top}, right={right}, bottom={bottom}")
-            print(f"   尺寸: {width} x {height}")
+            if os.getenv("WECHAT_VERBOSE_CAPTURE", "0") == "1":
+                print(f"📐 微信窗口坐标: ({left}, {top}, {right}, {bottom}), {width}x{height}")
 
             return {
                 "left": left,
@@ -281,12 +284,7 @@ class WeChatWindow:
 
     def is_running(self) -> bool:
         """检查微信是否在运行（不打印详细信息）"""
-        for win in gw.getAllWindows():
-            title = (win.title or "").strip()
-            if title and self._is_wechat_window(title):
-                self._window = win
-                return True
-        return False
+        return self.find()
 
     def get_uia_window(self):
         """
@@ -297,7 +295,7 @@ class WeChatWindow:
         """
         if self._uia_window is None:
             desktop = Desktop(backend="uia")
-            self._uia_window = desktop.window(title=self._window.title)
+            self._uia_window = desktop.window(handle=self._window._hWnd)
             self._uia_window.wait("exists", timeout=5)
         return self._uia_window
 

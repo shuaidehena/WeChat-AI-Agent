@@ -1,194 +1,111 @@
-"""
-个人语言风格分析器
+"""Personal voice statistics and optional evidence-backed, full-history synthesis."""
 
-两层分析:
-  1. 程序统计（长度、高频词、语气词、标点、emoji）
-  2. LLM 归纳（基于统计结果，禁止凭空生成）
-
-支持:
-  - analyze(messages)         全量分析
-  - analyze_from_history()    从所有 JSONL 历史采集
-  - update_style(message)     增量更新
-"""
-
-import sys
-import os
 import re
-import json
 from collections import Counter
+from pathlib import Path
+from statistics import median
 
-if sys.platform == "win32":
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-
+from memory.profile_reviews import claims_in
 from personal.style_schema import PersonalStyle
 from personal.style_storage import StyleStorage
 from personal.example_selector import ExampleSelector
+from personal.full_history import FullHistoryAnalysis, fingerprint
+from personal.history_reader import chat_text
 
-
-# 过滤噪音消息
-NOISE_EXACT = {
-    "哈哈", "呵呵", "嗯", "嗯嗯", "哦", "好的", "好", "ok", "OK",
-    "收到", "👍", "在", "在的", "？", "?", "。", "…", "...",
-}
-MIN_TEXT_LEN = 2
 PARTICLES = ("哈", "啊", "呢", "吧", "嘛", "哦", "嗯", "呗", "咯", "呀", "哇", "勒")
 EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\U00002600-\U000027BF]")
 
 
 class StyleAnalyzer:
-    """个人风格分析器"""
+    """Only explicit model analysis sends the owner's texts to the profile provider."""
 
-    LLM_PROMPT = """你是个人聊天风格分析器。根据以下【程序统计】和【用户真实消息】，生成一份详细的「个人说话画像」。
-
-【程序统计】
-{stats_json}
-
-【用户真实消息样本（共{sample_count}条，仅 me 发送）】
-{samples}
-
-【对话上下文片段（friend 问 → me 答）】
-{context_pairs}
-
-要求:
-1. 只能基于上面提供的内容归纳，禁止编造样本里没有的特征
-2. 越具体越好，避免「友好」「正常」等空泛词
-3. 从消息样本中提炼真实口癖、句式和雷点
-4. 只输出 JSON，不要解释
-
-输出格式:
-{{
-  "summary": "对用户说话风格的整体概括（80字内，像朋友描述TA怎么聊天）",
-  "tone": ["语气特点，最多6项"],
-  "personality": ["从聊天中体现的性格，最多6项"],
-  "communication_style": ["说话方式，最多8项，如：短句/爱反问/口语化/带调侃"],
-  "patterns": ["回复模式，最多6项"],
-  "avoid_words": ["用户明显少用或应避免的词/腔调，最多8项，如：当然/确实/您好"],
-  "how_to_reply": ["代用户回微信时要注意，最多6项，如：别太长/别用哈哈/别像客服"],
-  "topics_often_mentioned": ["用户常聊的话题，最多6项"],
-  "self_description_hints": "从聊天推断的身份/工作/生活状态（50字内，无则空）",
-  "voice_samples": ["从样本中摘选8条最有代表性的原话，必须逐字来自样本"]
-}}"""
-
-    def __init__(self, storage: StyleStorage = None, use_llm: bool = True):
+    def __init__(self, storage: StyleStorage = None, use_llm: bool = True, *, progress=None, cache_dir=None):
         self._storage = storage or StyleStorage()
         self._selector = ExampleSelector()
-        self._llm = None  # 延迟加载
+        self._llm = None
         self._use_llm = use_llm
+        self.progress = progress
+        self.cache_dir = cache_dir
 
-    # ========== 全量分析 ==========
-
-    def analyze(self, messages: list[dict], history_for_examples: list[dict] = None) -> PersonalStyle:
-        """
-        分析用户消息列表，生成 PersonalStyle
-
-        Args:
-            messages: [{"sender":"me","text":"..."}, ...] 或纯 me 消息
-            history_for_examples: 完整对话历史（含 friend），用于提取问答样例
-        """
-        texts = self._filter_my_messages(messages)
-        if not texts:
+    def analyze(self, messages: list[dict], history_for_examples: list[dict] = None, *,
+                stats_only: bool = False) -> PersonalStyle:
+        """Analyze every valid outgoing text. Other speakers are used only for local examples."""
+        own = [{**row, "text": text, "time": str(row.get("time") or row.get("timestamp") or "")}
+               for row in messages if row.get("sender") in ("me", "我") and (text := chat_text(row))]
+        if not own:
             return PersonalStyle()
 
+        texts = [row["text"] for row in own]
         stats = self._compute_stats(texts)
-        style = PersonalStyle(
-            avg_length=stats["avg_length"],
-            sentence_style=stats["sentence_style"],
-            common_words=stats["common_words"],
-            emoji_usage=stats["emoji_usage"],
-            punctuation_style=stats["punctuation_style"],
-            particle_words=stats["particle_words"],
-            message_count=len(texts),
-        )
+        counts = Counter(row.get("friend_id") or "" for row in own)
+        stats["distribution"]["largest_chat_share"] = round(max(counts.values()) / len(own), 3)
+        style = PersonalStyle(**stats, history_fingerprint=fingerprint(own))
+        if self._use_llm and not stats_only:
+            llm = self._get_llm()
+            if not llm.config.is_configured("profile"):
+                raise ValueError("请先配置画像模型，或选择仅做本地统计")
+            result = FullHistoryAnalysis(llm, self.progress, self.cache_dir).run(own, stats)
+            style.my_global_style = result["my_global_style"]
+            style.evidence = result["evidence"]
+            style.uncertainty = result["uncertainty"]
+            style.analysis_coverage = {**result["analysis_coverage"], "fingerprint": style.history_fingerprint}
+            style.model_version = 2
+            overview = style.my_global_style.get("summary", style.my_global_style)
+            style.summary = "\n".join(item["statement"] for item in claims_in(overview))
+        else:
+            style.summary = f"共 {len(texts)} 条本人文本，平均每条 {style.avg_length:.1f} 字"
+            style.reply_patterns = [style.punctuation_style]
+            if style.sentence_style == "short":
+                style.reply_patterns.append("平均消息较短")
 
-        # LLM 第二层（基于统计 + 更多样本）
-        llm_result = self._llm_analyze(stats, texts, history_for_examples or messages)
-        style.summary = llm_result.get("summary", "")
-        style.tone = llm_result.get("tone", [])
-        style.personality = llm_result.get("personality", [])
-        style.communication_style = llm_result.get("communication_style", [])
-        style.reply_patterns = llm_result.get("patterns", llm_result.get("reply_patterns", []))
-        style.avoid_words = llm_result.get("avoid_words", [])
-        style.how_to_reply = llm_result.get("how_to_reply", [])
-        style.topics_often_mentioned = llm_result.get("topics_often_mentioned", [])
-        style.self_description_hints = llm_result.get("self_description_hints", "")
-
-        # 问答样例 + 真实发言样例
-        hist = history_for_examples or messages
-        style.examples = self._selector.select(hist, avg_length=style.avg_length, max_n=8)
-        style.voice_samples = self._pick_voice_samples(
-            texts,
-            llm_result.get("voice_samples", []),
-            max_n=8,
-        )
-
+        history = history_for_examples if history_for_examples is not None else messages
+        style.examples = self._selector.select(history, avg_length=style.avg_length, max_n=8)
+        style.voice_samples = self._pick_voice_samples(texts, [], max_n=8)
         return style
 
     def analyze_from_history(self, history_dir: str = None, force: bool = False) -> PersonalStyle:
-        """从 storage/history/*.jsonl 采集全部 me 消息并分析"""
         return self.sync_from_storage(history_dir=history_dir, force=force)
 
-    def sync_from_storage(self, history_dir: str = None, force: bool = False) -> PersonalStyle:
-        """
-        从 storage 聊天记录同步个人风格
-
-        扫描 storage/history/ 下每个好友的 jsonl，
-        提取 sender=me 的消息 → 去重 → 分析 → 保存
-        """
+    def sync_from_storage(self, history_dir: str = None, force: bool = False, *,
+                          stats_only: bool = False) -> PersonalStyle:
+        """Rebuild on content changes, including edits and deletions with unchanged counts."""
         from personal.history_reader import HistoryReader
 
-        reader = HistoryReader(history_dir)
-        collected = reader.collect()
-
-        my_msgs = collected["my_messages"]
-        if not my_msgs:
-            print("⚠️ storage/history 中未找到 me 消息")
-            return self._storage.load()
-
+        collected = HistoryReader(history_dir).collect()
+        rows = collected["my_messages"]
         current = self._storage.load()
-        if not force and collected["unique_count"] <= current.message_count:
-            print(
-                f"  🎭 个人风格已是最新 "
-                f"({current.message_count}条, 来源 {len(current.sources)} 个好友)"
-            )
+        if not rows:
+            if self.progress:
+                self.progress("read_history", "没有可用的本人文本，保留现有画像")
+            return current
+        if self.progress:
+            self.progress("read_history", f"读取 {collected['files_read']} 份聊天记录，"
+                          f"去除 {collected['raw_count'] - len(rows)} 条重复导出，"
+                          f"跳过 {collected.get('malformed', 0)} 条格式错误的记录")
+        local = stats_only or not self._use_llm
+        signature = fingerprint(rows)
+        if (not force and current.history_fingerprint == signature
+                and current.message_count == len(rows)
+                and current.raw_count == collected["raw_count"]
+                and current.files_read == collected["files_read"]
+                and (local or current.analysis_coverage.get("fingerprint") == signature)):
             return current
 
-        style = self.analyze(
-            my_msgs,
-            history_for_examples=collected["all_history"],
-        )
+        if not local and self.cache_dir is None:
+            self.cache_dir = Path(self._storage.filepath).parent / "analysis_cache"
+        style = self.analyze(rows, history_for_examples=collected["all_history"], stats_only=local)
+        if not style.message_count:
+            return current
         style.sources = collected["sources"]
         style.raw_count = collected["raw_count"]
         style.files_read = collected["files_read"]
-        style.data_source = "storage/history"
-
-        self._storage.save(style)
-
-        top_sources = sorted(collected["sources"].items(), key=lambda x: -x[1])[:5]
-        src_str = ", ".join(f"{k}({v})" for k, v in top_sources)
-        print(
-            f"✅ 个人风格已从 storage 分析: "
-            f"{collected['unique_count']}条(去重前{collected['raw_count']}) "
-            f"来自{collected['files_read']}个好友 [{src_str}]"
-        )
-        return style
+        if not self._storage.save(style, stats_only=local, preserve_previous=stats_only):
+            raise OSError("个人画像保存失败")
+        return self._storage.load()
 
     def bootstrap_if_needed(self, min_messages: int = 5) -> PersonalStyle:
-        """启动时同步：storage 有数据则分析，否则加载已有"""
-        collected = __import__(
-            "personal.history_reader", fromlist=["HistoryReader"]
-        ).HistoryReader().collect()
-
-        if collected["unique_count"] >= min_messages:
-            return self.sync_from_storage(force=False)
-
-        style = self._storage.load()
-        if style.message_count >= min_messages:
-            return style
-
-        if collected["unique_count"] > 0:
-            return self.sync_from_storage(force=True)
-
-        return style
+        """Startup may refresh measurements, never start a provider job."""
+        return self.sync_from_storage(stats_only=True)
 
     def update_style(self, message: dict) -> PersonalStyle:
         """
@@ -201,8 +118,8 @@ class StyleAnalyzer:
         if sender not in ("me", "我"):
             return self._storage.load()
 
-        text = str(message.get("text") or message.get("content", "")).strip()
-        if not self._is_valid_message(text):
+        text = chat_text(message)
+        if not text:
             return self._storage.load()
 
         style = self._storage.load()
@@ -215,36 +132,22 @@ class StyleAnalyzer:
         # 更新 sentence_style
         style.sentence_style = self._length_to_style(style.avg_length)
 
-        # 增量更新 common_words（简单分词 + 2字词）
-        words = self._extract_words(text)
-        word_counter = Counter(style.common_words)
-        for w in words:
-            word_counter[w] = word_counter.get(w, 0) + 1
-        style.common_words = [w for w, _ in word_counter.most_common(8)]
-
-        # emoji 增量
-        if EMOJI_RE.search(text):
-            style.emoji_usage = (
-                style.emoji_usage * n + 1.0
-            ) / style.message_count
-
-        # 每积累 10 条重新 LLM 分析 + 样例（避免频繁调 API）
-        if style.message_count % 10 == 0:
-            self._refresh_llm_and_examples(style)
-
-        self._storage.save(style)
+        # A top-word list contains no historical frequencies. Keep it intact;
+        # full-history analysis is the only reliable way to recompute it.
+        style.emoji_usage = (style.emoji_usage * n + float(bool(EMOJI_RE.search(text)))) / style.message_count
+        self._storage.save(style, stats_only=True, preserve_previous=True)
         return style
 
     # ========== 统计层 ==========
 
     def _compute_stats(self, texts: list[str]) -> dict:
-        lengths = [len(t) for t in texts]
+        lengths = sorted(len(t) for t in texts)
         avg = sum(lengths) / len(lengths)
 
-        # 高频词
+        # Count once per message so a single long paste cannot dominate the vocabulary.
         word_counter = Counter()
         for t in texts:
-            for w in self._extract_words(t):
+            for w in dict.fromkeys(self._extract_words(t)):
                 word_counter[w] += 1
 
         # 语气词
@@ -252,95 +155,39 @@ class StyleAnalyzer:
         for t in texts:
             for p in PARTICLES:
                 if p in t:
-                    particle_counter[p] += t.count(p)
+                    particle_counter[p] += 1
 
         # 标点风格
-        period_ratio = sum(t.count("。") + t.count(".") for t in texts) / len(texts)
-        ellipsis_ratio = sum(t.count("…") + t.count("...") for t in texts) / len(texts)
-        question_ratio = sum(t.count("？") + t.count("?") for t in texts) / len(texts)
+        period_ratio = sum(t.rstrip().endswith(("。", ".")) and not t.rstrip().endswith("...")
+                           for t in texts) / len(texts)
+        ellipsis_ratio = sum("…" in t or "..." in t for t in texts) / len(texts)
+        question_ratio = sum("？" in t or "?" in t for t in texts) / len(texts)
 
         if ellipsis_ratio > 0.3:
-            punct_style = "爱用省略号，句子常不完整"
+            punct_style = "较常使用省略号"
         elif question_ratio > 0.4:
-            punct_style = "爱反问"
+            punct_style = "较常使用问号"
         elif period_ratio < 0.2:
-            punct_style = "很少用句号，口语断句"
+            punct_style = "较少使用句号"
         else:
-            punct_style = "正常标点"
+            punct_style = "有使用句号的习惯"
 
         emoji_msgs = sum(1 for t in texts if EMOJI_RE.search(t))
 
         return {
             "avg_length": round(avg, 1),
             "sentence_style": self._length_to_style(avg),
-            "common_words": [w for w, _ in word_counter.most_common(8)],
-            "particle_words": [p for p, _ in particle_counter.most_common(5)],
+            "common_words": [w for w, n in word_counter.most_common(8) if n >= 2],
+            "particle_words": [p for p, n in particle_counter.most_common(5) if n >= 2],
             "emoji_usage": round(emoji_msgs / len(texts), 3),
             "punctuation_style": punct_style,
             "message_count": len(texts),
+            "distribution": {
+                "median_length": median(lengths), "p90_length": lengths[(9 * len(lengths) - 1) // 10],
+                "up_to_three_chars": round(sum(n <= 3 for n in lengths) / len(lengths), 3),
+                "question_mark_share": round(question_ratio, 3),
+            },
         }
-
-    def _llm_analyze(
-        self,
-        stats: dict,
-        sample_texts: list[str],
-        history: list[dict] | None = None,
-    ) -> dict:
-        """第二层 LLM 分析（必须基于统计和真实样本）"""
-        if not self._use_llm:
-            return self._fallback_profile(stats, sample_texts)
-        try:
-            llm = self._get_llm()
-            if not llm.config.is_configured("profile"):
-                return self._fallback_profile(stats, sample_texts)
-
-            samples = "\n".join(f"- {t}" for t in sample_texts[:30])
-            context_pairs = self._format_context_pairs(history or [], limit=12)
-            prompt = self.LLM_PROMPT.format(
-                stats_json=json.dumps(stats, ensure_ascii=False, indent=2),
-                sample_count=len(sample_texts),
-                samples=samples,
-                context_pairs=context_pairs or "（无）",
-            )
-            response = llm.chat(prompt, task="profile")
-            data = self._safe_json(response)
-            if data:
-                return {
-                    "summary": str(data.get("summary", ""))[:120],
-                    "tone": (data.get("tone") or [])[:6],
-                    "personality": (data.get("personality") or [])[:6],
-                    "communication_style": (data.get("communication_style") or [])[:8],
-                    "patterns": (data.get("patterns") or data.get("reply_patterns") or [])[:6],
-                    "avoid_words": (data.get("avoid_words") or [])[:8],
-                    "how_to_reply": (data.get("how_to_reply") or [])[:6],
-                    "topics_often_mentioned": (data.get("topics_often_mentioned") or [])[:6],
-                    "self_description_hints": str(data.get("self_description_hints", ""))[:80],
-                    "voice_samples": (data.get("voice_samples") or [])[:8],
-                }
-        except Exception as e:
-            print(f"  ⚠️ 风格 LLM 分析跳过: {e}")
-
-        return self._fallback_profile(stats, sample_texts)
-
-    @staticmethod
-    def _format_context_pairs(history: list[dict], limit: int = 12) -> str:
-        pairs = []
-        for i, msg in enumerate(history):
-            if msg.get("sender") not in ("friend",):
-                continue
-            q = str(msg.get("text") or msg.get("content", "")).strip()
-            if not q or len(q) < 2:
-                continue
-            for j in range(i + 1, min(i + 4, len(history))):
-                nxt = history[j]
-                if nxt.get("sender") in ("me", "我"):
-                    a = str(nxt.get("text") or nxt.get("content", "")).strip()
-                    if a and len(a) >= 2:
-                        pairs.append(f"问: {q[:50]}\n答: {a[:60]}")
-                    break
-            if len(pairs) >= limit:
-                break
-        return "\n".join(pairs)
 
     @staticmethod
     def _pick_voice_samples(
@@ -362,7 +209,7 @@ class StyleAnalyzer:
                 return picked
 
         # 程序兜底：按长度/多样性选取
-        candidates = sorted(set(texts), key=len)
+        candidates = sorted(dict.fromkeys(texts), key=len)
         buckets = [
             candidates[: max(1, len(candidates) // 4)],
             candidates[len(candidates) // 3: len(candidates) // 3 + 3] if candidates else [],
@@ -384,95 +231,10 @@ class StyleAnalyzer:
                 break
         return picked
 
-    @staticmethod
-    def _fallback_profile(stats: dict, sample_texts: list[str]) -> dict:
-        """无 LLM 时用统计结果推断"""
-        tone = []
-        patterns = []
-        comm = []
-        if stats["sentence_style"] == "short":
-            tone.append("随意")
-            patterns.append("短回复")
-            comm.append("短句为主")
-        elif stats["sentence_style"] == "long":
-            patterns.append("有时发长消息")
-        if stats.get("particle_words"):
-            patterns.append(f"爱用「{'」「'.join(stats['particle_words'][:2])}」")
-            comm.append("口语语气词多")
-        if stats.get("emoji_usage", 0) > 0.1:
-            patterns.append("会用表情")
-        if not tone:
-            tone.append("口语")
-
-        summary = f"平均{stats.get('avg_length', 0):.0f}字左右，{'、'.join(tone)}的聊天风格"
-        return {
-            "summary": summary,
-            "tone": tone,
-            "personality": [],
-            "communication_style": comm,
-            "patterns": patterns,
-            "avoid_words": ["当然", "确实", "您好", "很高兴"],
-            "how_to_reply": ["别太长", "别像客服"],
-            "topics_often_mentioned": [],
-            "self_description_hints": "",
-            "voice_samples": sample_texts[:8],
-        }
-
     def _refresh_llm_and_examples(self, style: PersonalStyle):
-        """增量时周期性刷新 LLM 归纳和样例"""
-        from personal.history_reader import HistoryReader
-        collected = HistoryReader().collect()
-        texts = [m["text"] for m in collected["my_messages"]]
-        if not texts:
-            return
-        stats = self._compute_stats(texts)
-        llm_result = self._llm_analyze(stats, texts, collected["all_history"])
-        style.summary = llm_result.get("summary", style.summary)
-        style.tone = llm_result.get("tone", style.tone)
-        style.personality = llm_result.get("personality", style.personality)
-        style.communication_style = llm_result.get("communication_style", style.communication_style)
-        style.reply_patterns = llm_result.get("patterns", style.reply_patterns)
-        style.avoid_words = llm_result.get("avoid_words", style.avoid_words)
-        style.how_to_reply = llm_result.get("how_to_reply", style.how_to_reply)
-        style.topics_often_mentioned = llm_result.get("topics_often_mentioned", style.topics_often_mentioned)
-        style.self_description_hints = llm_result.get("self_description_hints", style.self_description_hints)
-        style.examples = self._selector.select(
-            collected["all_history"], avg_length=style.avg_length, max_n=8
-        )
-        style.voice_samples = self._pick_voice_samples(
-            texts, llm_result.get("voice_samples", []), max_n=8
-        )
-        style.sources = collected["sources"]
-        style.message_count = len(texts)
-
-    # ========== 历史采集（兼容旧接口）==========
-
-    def _collect_all_history(self, history_dir: str = None) -> tuple[list[dict], list[dict]]:
-        from personal.history_reader import HistoryReader
-        collected = HistoryReader(history_dir).collect()
-        return collected["my_messages"], collected["all_history"]
-
-    # ========== 工具 ==========
-
-    def _filter_my_messages(self, messages: list[dict]) -> list[str]:
-        texts = []
-        for m in messages:
-            if m.get("sender") not in ("me", "我"):
-                continue
-            text = str(m.get("text") or m.get("content", "")).strip()
-            if self._is_valid_message(text):
-                texts.append(text)
-        return texts
-
-    @staticmethod
-    def _is_valid_message(text: str) -> bool:
-        if not text or len(text) < MIN_TEXT_LEN:
-            return False
-        if text in NOISE_EXACT:
-            return False
-        if text.strip() in NOISE_EXACT:
-            return False
-        return True
+        """Explicit refresh for legacy callers. Never invoked during incremental updates."""
+        updated = self.sync_from_storage(force=True)
+        style.__dict__.update(updated.to_dict())
 
     @staticmethod
     def _length_to_style(avg: float) -> str:
@@ -502,19 +264,3 @@ class StyleAnalyzer:
             from llm.client import LLMClient
             self._llm = LLMClient()
         return self._llm
-
-    @staticmethod
-    def _safe_json(text: str) -> dict | None:
-        if not text:
-            return None
-        text = text.strip()
-        if text.startswith("```"):
-            text = re.sub(r"^```\w*\n?", "", text)
-            text = re.sub(r"\n?```$", "", text)
-        m = re.search(r"\{.*\}", text, re.DOTALL)
-        if not m:
-            return None
-        try:
-            return json.loads(m.group())
-        except json.JSONDecodeError:
-            return None

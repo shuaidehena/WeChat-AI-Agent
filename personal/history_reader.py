@@ -1,158 +1,100 @@
-"""
-从 storage/history/*.jsonl 提取用户（me）消息
+"""Scan every local JSONL export. Preserve repetitions, timestamps and original wording."""
 
-每个 jsonl 文件 = 与一个好友的聊天记录
-只提取 sender=me / 我 的消息，去重 + 过滤 OCR 噪音
-"""
-
-import sys
-import os
-import re
 import json
-import glob
+from pathlib import Path
 
-if sys.platform == "win32":
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+from memory.content_filter import MEMORY_NOISE_PREFIXES
+from memory.person_model import message_source_id
 
-from memory.content_filter import clean_for_memory, is_memory_noise
 
-# OCR 常见误识别
-DATE_RE = re.compile(r"^\d{4}年\d{1,2}月\d{1,2}日")
-TIME_RE = re.compile(r"^(昨天|今天|星期)?\s*\d{1,2}:\d{2}")
-PURE_NUM_RE = re.compile(r"^[\d\(\)\[\]\s\.,]+$")
+def chat_text(row: dict) -> str:
+    """Keep short replies, emoji, English and times. Ignore placeholders, UI and bot output."""
+    if row.get("source") == "wechatmsg_db" and row.get("type") not in (None, 1, "1"):
+        return ""
+    text = row.get("raw_text") or row.get("text") or row.get("content")
+    if not isinstance(text, str) or not text.strip():
+        return ""
+    stripped = text.strip()
+    if row.get("source") != "wechatmsg_db" and stripped in MEMORY_NOISE_PREFIXES:
+        return ""
+    if row.get("sender") in ("me", "我") and stripped.startswith(("[自动回复]:", "[自动回复]：")):
+        return ""
+    return text
+
+
+def _duplicate(contact, row, servers, local_ids):
+    """Some exports have no server ID until the message is acknowledged."""
+    server = str(row.get("server_id") or "").strip()
+    if server == "0":
+        server = ""
+    duplicate = False
+    if server:
+        duplicate = (contact, server) in servers
+        servers.add((contact, server))
+    if row.get("source_shard") and row.get("local_id") not in (None, ""):
+        key = contact, str(row["source_shard"]), str(row["local_id"])
+        if key in local_ids and (not server or not local_ids[key]):
+            duplicate = True
+        if server or key not in local_ids:
+            local_ids[key] = server
+    # Plain JSONL rows have no reliable identifier. Identical texts can be real repetitions.
+    return duplicate
 
 
 class HistoryReader:
-    """读取 storage 聊天历史，提取 me 消息"""
-
-    NOISE_EXACT = {
-        "哈哈", "呵呵", "嗯", "嗯嗯", "哦", "好的", "好", "ok", "OK",
-        "收到", "👍", "在", "在的", "？", "?", "。", "…", "...",
-    }
-    MIN_LEN = 2
-
     def __init__(self, history_dir: str = None):
-        if history_dir is None:
-            base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            history_dir = os.path.join(base, "storage", "history")
-        self.history_dir = history_dir
+        self.history_dir = Path(history_dir) if history_dir else Path(__file__).resolve().parents[1] / "storage/history"
 
     def collect(self) -> dict:
-        """
-        从所有好友 jsonl 采集
+        my_messages, history = [], []
+        sources, servers, local_ids = {}, set(), {}
+        raw_count = files_read = malformed = 0
 
-        Returns:
-            {
-              "my_messages": [{"sender":"me","text":"...","friend_id":"..."}, ...],
-              "all_history": [...],  # 完整对话（按文件顺序拼接，用于样例）
-              "sources": {"yangchunhui": 45, ...},  # 每个好友贡献的 me 条数
-              "raw_count": 1200,      # 去重前
-              "unique_count": 350,    # 去重后
-              "files_read": 8,
-            }
-        """
-        my_messages = []
-        all_history = []
-        sources: dict[str, int] = {}
-        seen_texts: set[str] = set()
-        raw_count = 0
-        files_read = 0
-
-        if not os.path.isdir(self.history_dir):
-            return self._empty_result()
-
-        for path in sorted(glob.glob(os.path.join(self.history_dir, "*.jsonl"))):
-            friend_id = os.path.basename(path)[:-6]  # 去掉 .jsonl
-            file_history = self._read_file(path)
-            if not file_history:
-                continue
-
-            files_read += 1
-            friend_me_count = 0
-
-            for msg in file_history:
-                all_history.append(msg)
-                sender = msg.get("sender", "")
-                if sender not in ("me", "我"):
-                    continue
-
-                text = clean_for_memory(
-                    str(msg.get("text") or msg.get("content", "")).strip()
-                )
-                if not self._is_valid_me_message(text):
-                    continue
-
-                raw_count += 1
-                norm = self._normalize(text)
-                if norm in seen_texts:
-                    continue
-                seen_texts.add(norm)
-
-                my_messages.append({
-                    "sender": "me",
-                    "text": text,
-                    "friend_id": friend_id,
-                })
-                friend_me_count += 1
-
-            if friend_me_count > 0:
-                sources[friend_id] = friend_me_count
+        for path in sorted(self.history_dir.glob("*.jsonl")):
+            # Stream rows so that binary attachment fields never accumulate in memory.
+            with path.open(encoding="utf-8-sig") as file:
+                files_read += 1
+                for number, line in enumerate(file, 1):
+                    if not line.strip():
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except json.JSONDecodeError:
+                        malformed += 1
+                        continue
+                    if not isinstance(row, dict):
+                        malformed += 1
+                        continue
+                    sender = row.get("sender")
+                    if sender not in ("me", "我", "friend", "对方"):
+                        continue
+                    text = chat_text(row)
+                    if not text:
+                        continue
+                    own = sender in ("me", "我")
+                    raw_count += int(own)
+                    contact = str(row.get("wxid") or path.stem)
+                    if _duplicate(contact, row, servers, local_ids):
+                        continue
+                    item = {
+                        "sender": "me" if own else "friend",
+                        "text": text,
+                        "friend_id": contact,
+                        "time": str(row.get("time") or row.get("timestamp") or ""),
+                        "source_id": message_source_id(path.stem, row, number),
+                        "source": row.get("source"),
+                    }
+                    history.append(item)
+                    if own:
+                        my_messages.append(item)
+                        sources[contact] = sources.get(contact, 0) + 1
 
         return {
             "my_messages": my_messages,
-            "all_history": all_history,
+            "all_history": history,
             "sources": sources,
             "raw_count": raw_count,
             "unique_count": len(my_messages),
             "files_read": files_read,
-        }
-
-    def _read_file(self, path: str) -> list[dict]:
-        records = []
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        records.append(json.loads(line))
-                    except json.JSONDecodeError:
-                        continue
-        except IOError:
-            pass
-        return records
-
-    def _is_valid_me_message(self, text: str) -> bool:
-        if not text or len(text) < self.MIN_LEN:
-            return False
-        if text in self.NOISE_EXACT:
-            return False
-        if is_memory_noise(text):
-            return False
-        if DATE_RE.search(text):
-            return False
-        if TIME_RE.match(text):
-            return False
-        if PURE_NUM_RE.match(text):
-            return False
-        # 纯英文 OCR 乱码（超过80% ASCII 且很短）
-        ascii_ratio = sum(c.isascii() for c in text) / max(len(text), 1)
-        if ascii_ratio > 0.8 and len(text) < 15 and not any("\u4e00" <= c <= "\u9fff" for c in text):
-            return False
-        return True
-
-    @staticmethod
-    def _normalize(text: str) -> str:
-        return re.sub(r"\s+", "", text.lower())
-
-    @staticmethod
-    def _empty_result() -> dict:
-        return {
-            "my_messages": [],
-            "all_history": [],
-            "sources": {},
-            "raw_count": 0,
-            "unique_count": 0,
-            "files_read": 0,
+            "malformed": malformed,
         }

@@ -1,0 +1,3 @@
+# Temporary development tools; never required or loaded by the SPA.
+.formatter-cache/
+__pycache__/

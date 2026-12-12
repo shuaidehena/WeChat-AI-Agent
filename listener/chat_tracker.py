@@ -36,6 +36,7 @@ class ChatTracker:
     TRACKER_VERSION = 3
     RETRY_DELAY_SEC = 10.0
     MAX_RETRY_ATTEMPTS = 3
+    PENDING_TTL_SEC = 300.0
 
     # OCR 滚动后轻微错字/改字：与已见内容相似度 ≥ 此阈值视为同一条
     OCR_VARIANT_MIN_LEN = 8
@@ -49,95 +50,82 @@ class ChatTracker:
 
     # ========== 主入口 ==========
 
-    def diff(self, friend_id: str, messages: list) -> list:
-        """
-        对比当前屏幕消息，返回真正新增的消息（按 Y 排序）
-
-        首次见到该好友：记录当前屏幕为基准，返回空（不回复历史消息）
-        """
+    def diff(self, friend_id: str, messages: list, *, allow_initial_latest: bool = False,
+             exact_text: bool = False) -> list:
+        """Return new events; passive first attach only establishes a baseline."""
         if not friend_id:
             return []
-
         state = self._get_state(friend_id)
-        seen: list[str] = state.setdefault("seen", [])
-        seen_contents: list[str] = state.setdefault("seen_contents", [])
-        current_friend = [
-            msg for msg in messages
-            if self.normalize_content(self._get_content(msg)) and not self.is_me_message(msg)
-        ]
-        current_records = [self._message_record(msg) for msg in current_friend]
-
+        seen = state.setdefault("seen", [])
+        seen_contents = state.setdefault("seen_contents", [])
+        current_friend = [m for m in messages
+                          if self.normalize_content(self._get_content(m)) and not self.is_me_message(m)]
+        current_records = [self._message_record(m) for m in current_friend]
+        now = time.time()
         if not state.get("initialized"):
-            for msg in messages:
-                self._remember(msg, seen, seen_contents)
+            initial = []
+            if allow_initial_latest:
+                # Only the contiguous incoming tail is eligible on an unread attach.
+                for message in reversed(messages):
+                    if self.is_me_message(message):
+                        break
+                    if self.normalize_content(self._get_content(message)):
+                        initial.append(message)
+                initial.reverse()
+            for message in messages:
+                self._remember(message, seen, seen_contents)
+            state.update(initialized=True, visible=current_records,
+                         pending=[self._pending_record(m, now) for m in initial])
             self._trim_seen(seen)
             self._trim_seen(seen_contents)
-            state["initialized"] = True
-            state["visible"] = current_records
-            state["pending"] = []
             self._save()
-            print(f"  📌 [{friend_id}] 首次快照: {len(messages)} 条（不回复历史）")
-            return []
+            return initial
 
         pending_before = len(state.setdefault("pending", []))
         new_msgs = self._collect_due_retries(state)
-        retry_state_changed = pending_before != len(state.get("pending", [])) or bool(new_msgs)
+        retry_changed = pending_before != len(state["pending"]) or bool(new_msgs)
         previous_visible = state.get("visible", [])
-        overlap = self._find_screen_overlap(previous_visible, current_records)
-        screen_candidates = current_friend[overlap:] if overlap > 0 else []
-
-        # 完全没有重叠时可能是窗口切换、滚动或 OCR 大幅变化，回退到长期指纹。
-        if not previous_visible:
-            screen_candidates = current_friend
-        elif overlap == 0:
-            screen_candidates = []
-
-        for msg in messages:
-            content = self.normalize_content(self._get_content(msg))
-            if not content:
+        overlap = self._find_screen_overlap(previous_visible, current_records, exact_text=exact_text)
+        candidates = current_friend[overlap:] if overlap else current_friend
+        replied = set(state.setdefault("last_replied", []))
+        # Filter before remembering this frame, otherwise every candidate is a duplicate.
+        for message in candidates:
+            content = self.normalize_content(self._get_content(message))
+            fp = self.fingerprint(message)
+            if not overlap and (fp in seen or fp in replied):
                 continue
-
-            # 自动回复前缀 → 一律视为自己，不参与增量回复
-            if self.is_me_message(msg):
-                self._remember(msg, seen, seen_contents)
+            if not exact_text and self._is_ocr_fragment(content, seen_contents):
                 continue
-
-            if self._is_ocr_fragment(content, seen_contents):
-                print(f"  ⏭ OCR碎片跳过: \"{content[:40]}\"")
-                self._remember(msg, seen, seen_contents)
+            if not exact_text and self._find_ocr_variant(content, seen_contents):
                 continue
-
-            variant_match = self._find_ocr_variant(content, seen_contents)
-            if variant_match:
-                print(
-                    f"  ⏭ OCR变体跳过: \"{content[:40]}\" "
-                    f"(≈ \"{variant_match[:40]}\")"
-                )
-                self._remember(msg, seen, seen_contents)
-                continue
-
-            fp = self.fingerprint(msg)
-            if fp not in seen:
-                seen.append(fp)
-                seen_contents.append(content)
-
-        for msg in screen_candidates:
-            record = self._message_record(msg)
-            record.update({
-                "event_id": uuid.uuid4().hex,
-                "attempts": 1,
-                "last_attempt": time.time(),
-            })
-            state.setdefault("pending", []).append(record)
-            new_msgs.append(msg)
-
+            # A clean repeat below an overlap is a separate event (e.g. 在吗).
+            state["pending"].append(self._pending_record(message, now))
+            new_msgs.append(message)
+        for message in messages:
+            self._remember(message, seen, seen_contents)
         state["visible"] = current_records
-
         self._trim_seen(seen)
         self._trim_seen(seen_contents)
-        if new_msgs or previous_visible != current_records or retry_state_changed:
+        if new_msgs or previous_visible != current_records or retry_changed:
             self._save()
         return new_msgs
+
+    def _pending_record(self, message, now: float) -> dict:
+        return dict(self._message_record(message), event_id=uuid.uuid4().hex,
+                    attempts=1, last_attempt=now, created_at=now)
+
+    def mark_terminal(self, friend_id: str, messages: list, reason: str = "blocked"):
+        """Acknowledge blocked/skipped events so they cannot be retried."""
+        if not friend_id or not messages:
+            return
+        state = self._get_state(friend_id)
+        fingerprints = {self.fingerprint(m) for m in messages}
+        state["pending"] = [r for r in state.setdefault("pending", [])
+                            if self.fingerprint(r) not in fingerprints]
+        replied = state.setdefault("last_replied", [])
+        replied.extend(fp for fp in fingerprints if fp not in replied)
+        self._trim_seen(replied, limit=200)
+        self._save()
 
     def get_unreplied_friend_msgs(self, friend_id: str, friend_msgs: list) -> list:
         """从 friend 新消息中筛出尚未回复的"""
@@ -223,7 +211,7 @@ class ChatTracker:
         )
 
     @staticmethod
-    def _find_screen_overlap(previous: list[dict], current: list[dict]) -> int:
+    def _find_screen_overlap(previous: list[dict], current: list[dict], *, exact_text=False) -> int:
         """返回上一屏后缀在当前屏中的结束位置，兼容向上/向下轻微滚动。"""
         max_len = min(len(previous), len(current))
         for size in range(max_len, 0, -1):
@@ -235,6 +223,28 @@ class ChatTracker:
                 ]
                 if old == new:
                     return start + size
+        if exact_text:
+            return 0
+        # Exact matches take priority. Allow one edit only for sufficiently long
+        # text: fuzzy matching two-character acknowledgements hides real messages.
+        def near(a, b):
+            if a.get("sender") != b.get("sender"):
+                return False
+            left, right = a.get("content", ""), b.get("content", "")
+            if left == right:
+                return True
+            if min(len(left), len(right)) < 4 or abs(len(left) - len(right)) > 1:
+                return False
+            if len(left) == len(right):
+                return sum(x != y for x, y in zip(left, right)) == 1
+            short, long = sorted((left, right), key=len)
+            index = next((i for i, (x, y) in enumerate(zip(short, long)) if x != y), len(short))
+            return short[index:] == long[index + 1:]
+
+        for size in range(max_len, 0, -1):
+            for start in range(len(current) - size + 1):
+                if all(near(a, b) for a, b in zip(previous[-size:], current[start:start + size])):
+                    return start + size
         return 0
 
     def _collect_due_retries(self, state: dict) -> list:
@@ -244,6 +254,14 @@ class ChatTracker:
         due = []
         kept = []
         for record in state.setdefault("pending", []):
+            created_at = record.get("created_at")
+            if created_at is not None and now - float(created_at) > self.PENDING_TTL_SEC:
+                replied = state.setdefault("last_replied", [])
+                fp = self.fingerprint(record)
+                if fp not in replied:
+                    replied.append(fp)
+                self._trim_seen(replied, limit=200)
+                continue
             attempts = int(record.get("attempts", 1))
             elapsed = now - float(record.get("last_attempt", 0))
             if attempts >= self.MAX_RETRY_ATTEMPTS and elapsed >= self.RETRY_DELAY_SEC:

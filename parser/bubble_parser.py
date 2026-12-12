@@ -8,6 +8,7 @@
 """
 
 import sys
+import os
 import numpy as np
 from PIL import Image
 from parser.message import Message
@@ -17,6 +18,11 @@ from wechat.sender import WeChatSender
 
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+
+def _debug_print(*args, **kwargs):
+    if os.getenv("WECHAT_VERBOSE_CAPTURE", "0") == "1":
+        print(*args, **kwargs)
 
 
 class BubbleParser:
@@ -66,10 +72,10 @@ class BubbleParser:
             list[Message]: 按 Y 坐标排序的结构化消息
         """
         if not ocr_result:
-            print("⚠️ OCR 结果为空")
+            _debug_print("⚠️ OCR 结果为空")
             return []
 
-        print(f"\n🫧 气泡分析: {len(ocr_result)} 个 OCR 条目, 聊天区宽度={self.chat_width}px")
+        _debug_print(f"\n🫧 气泡分析: {len(ocr_result)} 个 OCR 条目, 聊天区宽度={self.chat_width}px")
 
         # 1. 转换为 OcrItem
         items = self._extract_items(ocr_result)
@@ -83,7 +89,7 @@ class BubbleParser:
             ]
             skipped = raw_count - len(items)
             if skipped:
-                print(f"   🖼️ 过滤头像/边缘文字: {skipped} 条")
+                _debug_print(f"   🖼️ 过滤头像/边缘文字: {skipped} 条")
 
         # 1.5 过滤系统消息 / 时间分隔符，并清理误拼接的时间
         raw_count = len(items)
@@ -96,7 +102,7 @@ class BubbleParser:
         items = [item for item in items if item["text"]]
         skipped = raw_count - len(items)
         if skipped:
-            print(f"   🚫 过滤系统/时间: {skipped} 条")
+            _debug_print(f"   🚫 过滤系统/时间: {skipped} 条")
 
         # 2. 判断 sender（颜色优先，坐标兜底）
         color_hits = 0
@@ -108,22 +114,22 @@ class BubbleParser:
                     color_hits += 1
                     continue
             # 兜底：X 坐标
-            item["sender"] = self._classify(item["x"])
+            item["sender"] = self._classify(item)
 
         if color_hits > 0:
-            print(f"   🎨 颜色识别: {color_hits}/{len(items)} 条")
-        print(f"   中线 x={self._mid_x:.0f}px (兜底: 左=friend, 右=me)")
+            _debug_print(f"   🎨 颜色识别: {color_hits}/{len(items)} 条")
+        _debug_print(f"   中线 x={self._mid_x:.0f}px (兜底: 左=friend, 右=me)")
 
         # 3. 按 Y 排序
-        items.sort(key=lambda it: it["y"])
+        items.sort(key=lambda it: (round(it["y"] / 14), it["x"]))
 
         # 4. 合并同 sender 相邻文本
         messages = self._merge_adjacent(items)
         messages = self._fix_auto_reply_senders(messages)
 
-        print(f"✅ 解析完成: {len(messages)} 条消息")
+        _debug_print(f"✅ 解析完成: {len(messages)} 条消息")
         for msg in messages:
-            print(
+            _debug_print(
                 f"   [{msg.sender}] {display_text(msg.content)} "
                 f"@ ({int(msg.x)}, {int(msg.y)})"
             )
@@ -178,9 +184,10 @@ class BubbleParser:
         right = screenshot_width * cls.MESSAGE_LANE_RIGHT_RATIO
         return left <= center_x <= right
 
-    def _classify(self, x: float) -> str:
-        """根据 X 坐标判断（兜底方案）"""
-        return "friend" if x < self._mid_x else "me"
+    def _classify(self, item) -> str:
+        """Use bubble center; retain numeric input compatibility for older callers."""
+        center_x = item["x"] + item["w"] / 2 if isinstance(item, dict) else item
+        return "friend" if center_x < self.chat_width / 2 else "me"
 
     def _classify_by_color(self, item: dict, screenshot: Image.Image) -> str | None:
         """
@@ -212,7 +219,7 @@ class BubbleParser:
 
             # 裁剪并计算平均颜色
             crop = screenshot.crop((x1, y1, x2, y2))
-            arr = np.array(crop, dtype=np.float32)
+            arr = np.array(crop.convert("RGB"), dtype=np.float32)
 
             if arr.size == 0:
                 return None
@@ -228,6 +235,8 @@ class BubbleParser:
             # 判断白/灰色气泡: 三通道接近（差值小）
             max_diff = max(abs(r - g), abs(g - b), abs(r - b))
             avg_brightness = (r + g + b) / 3
+            if max_diff < 18 and 25 <= avg_brightness <= 85:
+                return "friend"
             if max_diff < 20 and avg_brightness > 100:
                 return "friend"
 

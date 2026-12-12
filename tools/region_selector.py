@@ -35,7 +35,7 @@ from utils.atomic_io import write_json_atomic
 class RegionSelector:
     """区域选择器 — 在微信截图上拖动选择聊天区域"""
 
-    def __init__(self, image: Image.Image, save_path: str):
+    def __init__(self, image: Image.Image, save_path: str, target_title: str = '微信'):
         """
         Args:
             image: 微信窗口的完整截图 (PIL Image)
@@ -52,7 +52,7 @@ class RegionSelector:
 
         # 创建窗口
         self.root = tk.Tk()
-        self.root.title("微信聊天区域选择器 — 拖动选择后按 Enter 确认")
+        self.root.title(f"校准窗口：{target_title} — 拖动选择后按 Enter 确认")
         self.root.resizable(False, False)
 
         # 窗口居中
@@ -157,6 +157,10 @@ class RegionSelector:
             "window_size": f"{self.image.width}x{self.image.height}",
         }
 
+        from config.settings import valid_message_region
+        if not valid_message_region(config, self.image.width, self.image.height):
+            self.label.config(text="请只框选右侧消息气泡区域，排除左侧列表、顶部标题和底部输入框，再按 Enter 保存")
+            return
         os.makedirs(os.path.dirname(self.save_path), exist_ok=True)
         write_json_atomic(self.save_path, config)
 
@@ -190,7 +194,8 @@ def main():
     if not wechat.find():
         print("❌ 请先启动微信！")
         return
-    wechat.activate()
+    if not wechat.activate():
+        return
 
     # 2. 获取窗口坐标
     rect = wechat.get_rectangle()
@@ -212,7 +217,7 @@ def main():
     )
     save_path = os.path.join(config_dir, "chat_region.json")
 
-    selector = RegionSelector(image, save_path)
+    selector = RegionSelector(image, save_path, wechat._window.title)
     selector.run()
 
 

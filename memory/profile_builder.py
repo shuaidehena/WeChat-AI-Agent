@@ -1,29 +1,25 @@
-"""
-好友画像生成器
-
-数据来源（优先级）:
-  1. storage/history/{friend_id}.jsonl  — 好友聊天记录（friend 消息）
-  2. ChromaDB 向量记忆                    — 长期记忆
-  3. LLM 归纳                             — 生成画像字段
-
-触发更新:
-  - 画像为空 且 (向量记忆>=3 或 历史friend消息>=10)
-  - 向量记忆新增>=2 且 距上次>12h
-  - 历史 friend 消息新增>=10 条
-"""
+"""显式生成单个好友的画像，分批核对聊天原文，全部成功后才写入。"""
 
 import sys
 import os
 import json
 import re
+import shutil
 from collections import Counter
+from dataclasses import replace
 from datetime import datetime
+from pathlib import Path
 
 from memory.profile import FriendProfile
 from memory.vector_memory import VectorMemory
 from memory.friend_history_reader import FriendHistoryReader
 from llm.client import LLMClient
 from utils.atomic_io import write_json_atomic
+from memory.profile_reviews import load_reviews, reviewed_model
+from memory.person_model import (
+    analysis_batches, analysis_json, build_model_prompt, claim_text, normalize_person_response, person_messages,
+    profile_cache_key, validate_model,
+)
 
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -34,58 +30,14 @@ PARTICLES = ("哈", "啊", "呢", "吧", "嘛", "哦", "嗯", "呗", "咯", "呀
 class ProfileBuilder:
     """好友画像生成器"""
 
-    MIN_MEMORIES = 5
-    MIN_NEW_MEMORIES = 2
-    MIN_MEMORIES_EMPTY_PROFILE = 3
-    MIN_HISTORY_EMPTY = 10          # 无画像时，历史 friend 消息阈值
-    MIN_NEW_HISTORY = 10            # 历史新增多少条触发更新
-    MIN_UPDATE_HOURS = 12
+    MAX_DATA_CHARS = 20000  # 包括消息元数据、JSON 转义、手工资料和辅助信息
+    MAX_OUTPUT_TOKENS = 8192
 
-    MAX_LIST_ITEMS = 8
-
-    UPDATE_PROMPT = """你是好友画像分析器。请根据以下【真实聊天记录和记忆】，生成一份详细的好友画像。
-
-【已有画像】
-{profile}
-
-【程序统计 — TA 的说话习惯】
-{friend_stats}
-
-【TA 的真实消息样本（共{sample_count}条）】
-{friend_samples}
-
-【长期记忆】
-{memories}
-
-【近期对话记录】
-{recent_chat}
-
-输出 JSON（只输出 JSON，不要解释）:
-{{
-  "relationship": "和用户的关系（如大学室友/同事/发小，尽量具体）",
-  "relationship_notes": "认识经过或关系细节（30字内，无则空）",
-  "background": "背景：工作/学校/城市等（30字内，无则空）",
-  "current_status": "TA 当前在忙什么（30字内）",
-  "recent_summary": "最近动态概括（50字内）",
-  "summary": "对 TA 的整体印象概括（80字内，像朋友描述朋友）",
-  "interests": ["兴趣爱好，最多8项，要具体"],
-  "personality": ["性格特点，最多8项"],
-  "communication_style": ["说话风格，最多8项，如：爱反问/嘴毒/短句/爱吐槽"],
-  "common_topics": ["常聊话题，最多8项"],
-  "key_facts": ["关键事实：名字/工作/学校/重要经历，最多8项"],
-  "dislikes": ["TA 讨厌或雷点，最多5项，无则空数组"],
-  "how_to_talk": ["和 TA 聊天时要注意，最多5项，如：别说哈哈/别太长"]
-}}
-
-要求:
-1. 只能基于提供的内容归纳，禁止编造聊天记录里没有的信息
-2. 保留已有画像中的正确信息，补充新发现的细节
-3. 越具体越好，避免「日常」「朋友」等空泛词
-4. 从 TA 的消息样本中提炼真实说话风格"""
-
-    def __init__(self, friend_id: str, friend_name: str = ""):
+    def __init__(self, friend_id: str, friend_name: str = "", progress=None):
         self.friend_id = friend_id
         self.friend_name = friend_name
+        self.progress = progress
+        self._report("open_memory", "打开已有画像和记忆库")
         self._vm = VectorMemory(friend_id)
         self._llm = LLMClient()
         self._history_reader = FriendHistoryReader(friend_id)
@@ -98,6 +50,11 @@ class ProfileBuilder:
         self._profile_path = os.path.join(profile_dir, f"{friend_id}.json")
         self.profile = self._load()
 
+    def _report(self, stage, text):
+        callback = getattr(self, "progress", None)
+        if callback:
+            callback(stage, text)
+
     def _load(self) -> FriendProfile:
         if os.path.exists(self._profile_path):
             try:
@@ -107,167 +64,225 @@ class ProfileBuilder:
                 pass
         return FriendProfile(friend_id=self.friend_id, name=self.friend_name)
 
-    def _save(self):
-        self.profile.updated_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        self.profile.memory_count = self._vm.count()
-        if self.friend_name and not self.profile.name:
-            self.profile.name = self.friend_name
-        write_json_atomic(self._profile_path, self.profile.to_dict())
-
-    # ========== 从 storage 同步 ==========
+    def _save(self, candidate=None):
+        candidate = candidate or self.profile
+        candidate.updated_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        candidate.memory_count = self._vm.count()
+        if self.friend_name and not candidate.name:
+            candidate.name = self.friend_name
+        if candidate.model_version == 2 and os.path.isfile(self._profile_path):
+            try:
+                with open(self._profile_path, encoding="utf-8") as source:
+                    prior = json.load(source)
+                previous = os.path.join(os.path.dirname(self._profile_path), "backup", self.friend_id + "-previous.json")
+                write_json_atomic(previous, prior)
+                if prior.get("model_version", 1) < 2:
+                    backup = os.path.join(os.path.dirname(self._profile_path), "backup", self.friend_id + "-before-v2.json")
+                    os.makedirs(os.path.dirname(backup), exist_ok=True)
+                    if not os.path.exists(backup):
+                        shutil.copy2(self._profile_path, backup)
+            except json.JSONDecodeError:
+                pass
+        write_json_atomic(self._profile_path, candidate.to_dict())
+        self.profile = candidate
 
     def sync_from_storage(self, force: bool = False) -> FriendProfile | None:
-        """
-        从 storage/history/{friend_id}.jsonl 读取聊天记录，更新画像
-
-        提取 sender=friend 消息 → 统计 + 样例 → 结合向量记忆 → LLM 分析
-        """
-        collected = self._history_reader.collect()
-        friend_count = collected["unique_friend_count"]
-
-        if friend_count == 0 and self._vm.count() == 0:
-            return None
-
-        if not force and not self.should_update(history_count=friend_count):
-            return None
-
-        return self.update_profile(
-            recent_chat=collected["all_history"],
-            collected=collected,
-        )
+        # Only the explicit generation action or an explicit forced sync may
+        # send the complete conversation. Listening never grants this permission.
+        return self.update_profile() if force else None
 
     def should_update(self, history_count: int = None) -> bool:
-        vm_count = self._vm.count()
-        if history_count is None:
-            history_count = self._history_reader.collect()["unique_friend_count"]
-
-        new_memories = vm_count - self.profile.memory_count
-        new_history = history_count - self.profile.history_count
-
-        # 画像为空 → 有足够数据就更新
-        if self.profile.is_empty():
-            if vm_count >= self.MIN_MEMORIES_EMPTY_PROFILE:
-                return True
-            if history_count >= self.MIN_HISTORY_EMPTY:
-                return True
-            return False
-
-        # 历史新增足够
-        if new_history >= self.MIN_NEW_HISTORY:
-            return self._hours_since_update() >= 1  # 历史更新间隔放宽到1h
-
-        # 向量记忆新增
-        if vm_count >= self.MIN_MEMORIES and new_memories >= self.MIN_NEW_MEMORIES:
-            return self._hours_since_update() >= self.MIN_UPDATE_HOURS
-
+        """The listener checks this before scanning or submitting any history."""
         return False
 
-    def _hours_since_update(self) -> float:
-        try:
-            last = datetime.strptime(self.profile.updated_time[:19], "%Y-%m-%d %H:%M:%S")
-            return (datetime.now() - last).total_seconds() / 3600
-        except ValueError:
-            return 999.0
+    def _owner_context(self):
+        folder = Path(self._profile_path).parent
+        path = (folder.parent if folder.name == "profiles" else folder) / "friends.json"
+        if not path.is_file():
+            return {}
+        friends = json.loads(path.read_text(encoding="utf-8-sig"))
+        matches = [meta for meta in friends.values()
+                   if isinstance(meta, dict) and meta.get("friend_id") == self.friend_id]
+        if len(matches) > 1:
+            raise ValueError("找到多份同一联系人 ID 的手工资料，请先核对")
+        if not matches:
+            return {}
+        context = {}
+        for key in ("relation", "tags", "notes"):
+            value = matches[0].get(key)
+            if not value:
+                continue
+            if key == "relation" and isinstance(value, str):
+                context[key] = value
+            elif key != "relation" and isinstance(value, list) and all(isinstance(v, str) for v in value):
+                context[key] = value
+            else:
+                raise ValueError(f"联系人手工资料 {key} 格式错误")
+        return context
+
+    def _request(self, prompt, sources, label, coverage, *, partial):
+        mode = "partial" if partial else "person"
+        repair = ("上次结果格式或证据不合规，请重新分析。只给出完整 JSON，检查所有字段类型、"
+                  "证据编号及逐字原话，时间和发送方须与对应来源完全一致。精简重复项，确保闭合。\n")
+        prompts = [prompt, repair + prompt]
+        # Cache only verified intermediate results. Final profiles are always
+        # regenerated, and every hit is checked against this request's sources.
+        if partial:
+            folder = Path(self._profile_path).parent / "cache" / self.friend_id
+            paths = [folder / (profile_cache_key(self._llm, p, self.MAX_OUTPUT_TOKENS) + ".json")
+                     for p in prompts]
+            for path in paths:
+                if not path.is_file():
+                    continue
+                try:
+                    model = validate_model(json.loads(path.read_text(encoding="utf-8")), sources, mode)
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    continue
+                coverage["cache_hits"] += 1
+                self._report("prepare", f"{label}，已核对并复用本地归纳")
+                return model
+
+        for attempt, request in enumerate(prompts):
+            step = label + ("，格式或证据不合规，重试 1/1" if attempt else "")
+            self._report("model", step)
+            response = self._llm.chat(request, task="profile", max_tokens=self.MAX_OUTPUT_TOKENS)
+            self._report("validate", f"核对证据 · {step}")
+            coverage["model_calls"] += 1
+            if (isinstance(response, str) and response.startswith(("[错误]", "[配置错误]"))
+                    and not response.startswith(("[错误] 模型输出超出长度限制", "[错误] 模型返回空内容"))):
+                raise ValueError(f"{label}失败，{response}")
+            try:
+                data = self._safe_json(response)
+                if not data:
+                    raise ValueError("未返回完整的 JSON 画像")
+                model = validate_model(normalize_person_response(data, sources), sources, mode)
+            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                if attempt:
+                    reason = str(exc) if isinstance(exc, ValueError) else "画像格式不正确"
+                    raise ValueError(f"{label}重试后未通过核对，{reason}") from exc
+                coverage["retries"] += 1
+                continue
+            if partial:
+                try:
+                    write_json_atomic(str(paths[attempt]), model)
+                except OSError:
+                    self._report("prepare", f"{label}未能写入缓存，继续分析")
+            return model
+
+    def _analyze_history(self, messages, stats, owner, coverage):
+        # Budget the serialized input, not just the visible text. The fixed
+        # reserve covers payload keys, coverage counters and stage labels.
+        budget = self.MAX_DATA_CHARS - len(analysis_json([stats, owner])) - 768
+        if budget < 4096:
+            raise ValueError("手工资料和核对反馈过长，无法完整加入画像，请精简后重试")
+        batches = analysis_batches(messages, budget, messages=True)
+        coverage.update(batches=len(batches), model_calls=0, cache_hits=0, retries=0)
+        # Keep volatile counters out of the model input and cache key. Partial
+        # batches use only local data so later appends do not invalidate them.
+        scope = {k: v for k, v in coverage.items() if k not in ("model_calls", "cache_hits", "retries")}
+
+        def analyze(items, phase, label):
+            merge = phase in ("reduce", "final")
+            partial = phase in ("batch", "reduce")
+            prompt, sources = build_model_prompt(
+                [] if merge else items, {}, {"owner_feedback": stats["owner_feedback"]} if partial else stats,
+                segments=items if merge else None, owner_context=owner, phase=phase,
+                coverage={"sampled": False, "partial": True} if partial else scope)
+            return self._request(prompt, sources, label, coverage, partial=partial)
+
+        if len(batches) == 1:
+            return analyze(batches[0], "full", f"分析全部 {len(messages)} 条双方消息（1/1）")
+
+        segments = []
+        for number, batch in enumerate(batches, 1):
+            segment = analyze(batch, "batch", f"分析聊天记录 {number}/{len(batches)}，共 {len(messages)} 条消息")
+            segments.append({key: value for key, value in segment.items() if value})
+
+        # Every level consumes all previous summaries, with their original
+        # quotes. A singleton can pass unchanged to the next level.
+        level = 1
+        while True:
+            groups = analysis_batches(segments, budget)
+            if len(groups) == 1:
+                result = analyze(groups[0], "final", f"综合全部 {len(batches)} 个批次，生成好友画像")
+                # Also recheck the final evidence directly against the JSONL
+                # text, including any messages split across several requests.
+                return validate_model(result, {row["source_id"]: row for row in messages})
+            if len(groups) == len(segments):
+                raise ValueError("分段结论过长，无法完整合并，请重新生成")
+            segments = []
+            for number, group in enumerate(groups, 1):
+                if len(group) == 1:
+                    segments.append(group[0])
+                    continue
+                segment = analyze(group, "reduce", f"第 {level} 层归纳 {number}/{len(groups)}")
+                segments.append({key: value for key, value in segment.items() if value})
+            level += 1
 
     def update_profile(
         self,
         recent_chat: list[dict] = None,
         collected: dict = None,
     ) -> FriendProfile | None:
-        if collected is None:
-            collected = self._history_reader.collect()
-        if recent_chat is None:
-            recent_chat = collected.get("all_history", [])
-
-        friend_msgs = collected.get("friend_messages", [])
-        friend_texts = [m["text"] for m in friend_msgs]
-
-        # 向量记忆
-        all_items = self._vm.list_all(limit=80)
-        memory_texts = list(dict.fromkeys(
-            m["text"] for m in all_items if m.get("text")
-        ))
-
-        if not friend_texts and not memory_texts:
-            return None
-
-        # 程序统计 TA 说话习惯
-        stats = self._analyze_friend_stats(friend_texts)
-        friend_samples = self._pick_friend_samples(friend_texts, stats.get("avg_length", 10), max_n=20)
-
+        self.last_error = ""
         try:
-            old_profile = json.dumps(self.profile.to_dict(), ensure_ascii=False, indent=2)
-            # 对话取更多：优先最近，也抽样早期
-            chat_lines = collected.get("all_history", recent_chat)
-            recent_part = chat_lines[-60:]
-            early_part = chat_lines[:30] if len(chat_lines) > 90 else []
-            chat_for_prompt = early_part + recent_part
+            self._report("read_history", "读取所选联系人的全部本地聊天记录")
+            if collected is None:
+                collected = self._history_reader.collect()
+            records = collected.get("analysis_history", collected.get("all_history", recent_chat or []))
+            messages = person_messages(records, self.friend_id)
+            friend_texts = [row["text"] for row in messages if row["sender"] == "friend"]
+            if not friend_texts:
+                raise ValueError("当前记录没有可核对的对方消息，请先提取该好友的聊天记录")
 
-            prompt = self.UPDATE_PROMPT.format(
-                profile=old_profile,
-                friend_stats=json.dumps(stats, ensure_ascii=False, indent=2),
-                sample_count=len(friend_samples),
-                friend_samples="\n".join(f"- {t}" for t in friend_samples[:25]),
-                memories="\n".join(f"- {t}" for t in memory_texts[-40:]) or "（暂无）",
-                recent_chat=self._format_recent_chat(chat_for_prompt) or "（暂无）",
-            )
-            response = self._llm.chat(prompt, task="profile")
-            data = self._safe_json(response)
-            if not data:
-                return None
+            self._report("read_memory", "读取该好友的手工资料、核对反馈和记忆提示")
+            owner = self._owner_context()
+            reviews = load_reviews(self._profile_path)
+            hints = []
+            for item in self._vm.list_all(limit=80):
+                text = item.get("text")
+                if text and text not in hints and len(analysis_json(hints + [text])) <= 1200:
+                    hints.append(text)
 
-            list_fields = [
-                "interests", "personality", "communication_style",
-                "common_topics", "key_facts", "dislikes", "how_to_talk",
-            ]
-            for field in list_fields:
-                new_items = data.get(field, [])
-                if isinstance(new_items, list) and new_items:
-                    existing = getattr(self.profile, field, [])
-                    merged = list(dict.fromkeys(
-                        existing + [str(x).strip() for x in new_items if x]
-                    ))[: self.MAX_LIST_ITEMS]
-                    setattr(self.profile, field, merged)
-
-            str_fields = {
-                "relationship": 40,
-                "relationship_notes": 80,
-                "background": 80,
-                "current_status": 60,
-                "recent_summary": 80,
-                "summary": 120,
+            self._report("prepare", f"统计并分批处理 {len(messages)} 条双方消息")
+            # Visible non-text placeholders still go through analysis, but
+            # they are not examples of anyone's vocabulary.
+            speech = [row["text"] for row in messages
+                      if row["sender"] == "friend" and "type" not in row]
+            stats = self._analyze_friend_stats(speech)
+            stats.update(existing_memory_hints=hints, owner_feedback=reviews)
+            total = collected.get("total_lines", len(records))
+            coverage = {
+                "available_records": total, "supplied_records": len(messages),
+                "friend_records": len(friend_texts), "my_records": len(messages) - len(friend_texts),
+                "skipped_records": total - len(messages), "sampled": False,
+                "owner_fields": list(owner),
             }
-            for field, max_len in str_fields.items():
-                val = data.get(field, "")
-                if isinstance(val, str) and val.strip():
-                    setattr(self.profile, field, val.strip()[:max_len])
-
-            # 保存统计-derived 字段
-            self.profile.voice_samples = friend_samples[:8]
-            self.profile.history_count = collected.get("unique_friend_count", 0)
-            self.profile.data_source = "storage/history"
-
-            # 程序层补充 communication_style（若 LLM 未给出）
-            if stats.get("length_hint") and not self.profile.communication_style:
-                self.profile.communication_style = [stats["length_hint"]]
-            if stats.get("particles") and len(self.profile.communication_style) < 3:
-                hint = f"爱用「{'」「'.join(stats['particles'][:2])}」"
-                if hint not in self.profile.communication_style:
-                    self.profile.communication_style.append(hint)
-
-            self._save()
-            print(
-                f"🖼 画像更新: {self.friend_name or self.friend_id} "
-                f"(历史{self.profile.history_count}条, 记忆{self.profile.memory_count}条)"
+            model = self._analyze_history(messages, stats, owner, coverage)
+            style = [stats["length_hint"]] if stats.get("length_hint") else []
+            if stats.get("particles"):
+                style.append(f"常见语气词「{'」「'.join(stats['particles'][:2])}」")
+            # Prepare a separate object so even a failed atomic write cannot
+            # publish a partial profile via an already cached builder.
+            candidate = replace(
+                self.profile, model_version=2, analysis=model, history_coverage=coverage,
+                history_records_seen=total, history_count=collected.get("unique_friend_count", len(set(speech))),
+                data_source="storage/history", communication_style=style,
+                voice_samples=self._pick_friend_samples(speech, stats.get("avg_length", 10)),
+                summary=claim_text(model["person_profile"].get("summary")),
+                relationship=claim_text(model["relationship_profile"].get("relationship")),
             )
+            self._report("save", f"证据核对通过，保存画像（已处理 {len(messages)} 条双方消息）")
+            self._save(candidate)
             return self.profile
-
-        except Exception as e:
-            print(f"⚠️ 画像更新失败: {e}")
+        except Exception as exc:
+            self.last_error = str(exc) or "好友画像生成失败"
             return None
 
     def get_profile_text(self) -> str:
         p = self.profile
+        if p.analysis:
+            return json.dumps(reviewed_model(p.analysis, load_reviews(self._profile_path)), ensure_ascii=False)
         if p.is_empty() and not p.voice_samples:
             return ""
 
@@ -381,10 +396,7 @@ class ProfileBuilder:
         if text.startswith("```"):
             text = re.sub(r"^```\w*\n?", "", text)
             text = re.sub(r"\n?```$", "", text)
-        m = re.search(r"\{.*\}", text, re.DOTALL)
-        if not m:
-            return None
         try:
-            return json.loads(m.group())
+            return json.loads(text)
         except json.JSONDecodeError:
             return None

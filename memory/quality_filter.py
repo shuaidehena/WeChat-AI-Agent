@@ -43,6 +43,7 @@ class MemoryQualityFilter:
 
     # 类型的默认重要度和有效期
     TYPE_DEFAULTS = {
+        "fact":         {"importance": 0.70, "expire_days": 180},
         "identity":     {"importance": 0.90, "expire_days": None},
         "relationship": {"importance": 0.80, "expire_days": 365},
         "goal":         {"importance": 0.75, "expire_days": 90},
@@ -55,7 +56,7 @@ class MemoryQualityFilter:
     # 情绪降权模式
     EMOTION_DOWNGRADE = ["废物", "想死", "崩溃", "死了算了", "不想活", "垃圾"]
 
-    def filter(self, content: str, existing_type: str = None) -> dict | None:
+    def filter(self, content: str, existing_type: str = None, importance: float | None = None) -> dict | None:
         """
         过滤并分类记忆
 
@@ -85,7 +86,10 @@ class MemoryQualityFilter:
 
         # 规则4: 获取默认参数
         defaults = self.TYPE_DEFAULTS.get(mem_type, self.TYPE_DEFAULTS["event"])
-        importance = defaults["importance"]
+        try:
+            importance = max(0.0, min(1.0, float(importance))) if importance is not None else defaults["importance"]
+        except (ValueError, TypeError):
+            importance = defaults["importance"]
         expire_days = defaults["expire_days"]
 
         # 情绪降权：降低 importance

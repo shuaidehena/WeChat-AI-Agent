@@ -44,7 +44,10 @@ class ReplyDecision:
         r'有空', r'忙吗',         # 邀约
     ]
 
-    def should_reply(self, message) -> bool:
+    def __init__(self, skip_trivial: bool = False):
+        self.skip_trivial = skip_trivial
+
+    def should_reply(self, message, skip_trivial: bool | None = None) -> bool:
         """
         对方发的每条消息都回（除了自己的和系统消息）
         """
@@ -60,7 +63,10 @@ class ReplyDecision:
             return False
 
         # 系统消息不回复
-        if content in {"[图片]", "[视频]", "[语音]", "[文件]", "[链接]", "[表情]"}:
+        if content in {"[图片]", "[视频]", "[语音]", "[文件]", "[链接]", "[表情]", "[动画表情]", "[语音通话]", "[视频通话]", "[转账]", "[红包]", "[位置]", "[名片]", "[聊天记录]"}:
+            return False
+
+        if (self.skip_trivial if skip_trivial is None else skip_trivial) and content in self.NO_REPLY_EXACT:
             return False
 
         # 对方发的都回

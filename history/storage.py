@@ -6,11 +6,52 @@
 import sys
 import os
 import json
+import threading
 from datetime import datetime
 from context.context_guard import ContextGuard
 
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+
+_file_locks = {}
+_file_locks_guard = threading.RLock()
+
+
+def history_lock(path):
+    key = os.path.normcase(os.path.realpath(path))
+    with _file_locks_guard:
+        return _file_locks.setdefault(key, threading.RLock())
+
+
+def history_tail_rows(path, limit=20):
+    """Read only the last physical JSONL lines, preserving append order."""
+    if limit <= 0:
+        return []
+    with history_lock(path):
+        try:
+            with open(path, "rb") as source:
+                source.seek(0, os.SEEK_END)
+                position = source.tell()
+                chunks, newlines = [], 0
+                while position > 0 and newlines < limit + 1:
+                    size = min(65536, position)
+                    position -= size
+                    source.seek(position)
+                    chunk = source.read(size)
+                    chunks.append(chunk)
+                    newlines += chunk.count(b"\n")
+        except FileNotFoundError:
+            return []
+    rows = []
+    for line in b"".join(reversed(chunks)).splitlines()[-limit:]:
+        try:
+            row = json.loads(line.decode("utf-8-sig"))
+            if isinstance(row, dict):
+                rows.append(row)
+        except (UnicodeDecodeError, ValueError):
+            continue
+    return rows
 
 
 class HistoryStorage:
@@ -32,12 +73,12 @@ class HistoryStorage:
 
     def save(self, messages: list[dict]):
         """追加保存消息"""
-        with open(self._path, "a", encoding="utf-8") as f:
+        with history_lock(self._path), open(self._path, "a", encoding="utf-8") as f:
             for msg in messages:
                 record = {
-                    "time": msg.get("time", datetime.now().strftime("%H:%M:%S")),
+                    "time": msg.get("time") or datetime.now().astimezone().isoformat(timespec="seconds"),
                     "sender": msg.get("sender", "friend"),
-                    "text": msg.get("text", ""),
+                    "text": msg.get("text", msg.get("content", "")),
                 }
                 f.write(json.dumps(record, ensure_ascii=False) + "\n")
                 self._count += 1
@@ -47,7 +88,7 @@ class HistoryStorage:
         if not os.path.exists(self._path):
             return []
         messages = []
-        with open(self._path, "r", encoding="utf-8") as f:
+        with history_lock(self._path), open(self._path, "r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if line:
@@ -71,29 +112,21 @@ class HistoryStorage:
         if not os.path.exists(self._path):
             return []
 
-        raw: list[dict] = []
-        with open(self._path, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-
-        for line in lines[-scan_tail:]:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                raw.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
+        if limit <= 0 or scan_tail <= 0:
+            return []
+        raw = history_tail_rows(self._path, scan_tail)
 
         deduped: list[dict] = []
         for msg in raw:
             sender = msg.get("sender", "friend")
-            text = str(msg.get("text", "")).strip()
+            text = str(msg.get("text", msg.get("content", ""))).strip()
             if not text:
                 continue
             prev = deduped[-1] if deduped else None
-            if prev and prev["sender"] == sender and prev["content"] == text:
+            if (msg.get("source") != "wechatmsg_db" and prev
+                    and prev["sender"] == sender and prev["content"] == text):
                 continue
-            deduped.append({"sender": sender, "content": text})
+            deduped.append({"time": msg.get("time", msg.get("timestamp", "")), "sender": sender, "content": text})
 
         return deduped[-limit:]
 

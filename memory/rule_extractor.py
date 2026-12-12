@@ -22,7 +22,8 @@ class RuleExtractor:
 
     def extract(self, text: str, friend_id: str = "", friend_name: str = "") -> MemoryItem | None:
         text = text.strip()
-        if len(text) < 4:
+        if (len(text) < 4 or text.startswith("你")
+                or any(word in text for word in ("?", "？", "吗", "什么", "哪", "几点", "不是", "没", "并非"))):
             return None
 
         subject = friend_name or "TA"
@@ -56,7 +57,7 @@ class RuleExtractor:
                 lambda m, s, t: f"{s}是{m.group(1).strip()}相关",
             ),
             (
-                re.compile(r"(?:最)?喜欢(.{2,15})"),
+                re.compile(r"(?<!不)(?:最)?喜欢(.{2,15})"),
                 "preference", 0.75,
                 lambda m, s, t: f"{s}喜欢{m.group(1).strip('了过吧呢')}",
             ),

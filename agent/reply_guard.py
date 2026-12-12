@@ -9,6 +9,8 @@
 """
 
 import sys
+import re
+import os
 
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -30,11 +32,29 @@ class ReplyGuard:
         "我是机器人", "我是助手", "AI助手",
         "I am an AI", "as an AI",
         "根据我的训练数据", "根据我的知识",
-        "我不能", "我无法回答",
+        "作为AI我不能", "我无法为你提供", "我无法回答",
+        "<untrusted_data>", "<person_profile>", "<current_message>", '"evidence_ids"',
     ]
 
     # 错误前缀（API 错误等）
     ERROR_PREFIXES = ["[错误]", "[配置错误]", "Error:", "[ERROR]"]
+
+    @staticmethod
+    def strip_prefix(reply: str) -> str:
+        text = reply.strip()
+        configured = os.getenv("WECHAT_OUTGOING_PREFIX", "")
+        prefixes = ("[自动回复]:", "[自动回复]：", "【自动回复】:", "【自动回复】：", "机器人:", "机器人：")
+        while text:
+            previous = text
+            for prefix in ((configured,) if configured else ()) + prefixes:
+                if text.startswith(prefix):
+                    text = text[len(prefix):].lstrip()
+                    break
+            text = re.sub(r"^\[(?:自动回复|AI回复|auto[ -]?reply)\]\s*[:：]?\s*", "", text, flags=re.I).strip()
+            if previous == text:
+                break
+        return text
+
 
     def check(self, reply: str) -> tuple[bool, str]:
         """
@@ -52,7 +72,11 @@ class ReplyGuard:
         if not reply or not reply.strip():
             return False, "回复为空"
 
-        reply = reply.strip()
+        reply = self.strip_prefix(reply)
+        if not reply:
+            return False, "回复为空"
+        if re.search(r'\{\s*"reply"\s*:', reply):
+            return False, "回复包含内部 JSON"
 
         # 2. API 错误消息
         for prefix in self.ERROR_PREFIXES:
@@ -65,7 +89,7 @@ class ReplyGuard:
 
         # 4. 风险词检查
         for word in self.RISK_WORDS:
-            if word in reply:
+            if word.casefold() in reply.casefold():
                 return False, f"包含风险词: \"{word}\""
 
         return True, "ok"

@@ -9,6 +9,7 @@
 """
 
 import sys
+import threading
 
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -17,6 +18,7 @@ CHINESE_MODEL = "BAAI/bge-small-zh-v1.5"
 CHINESE_DIM = 512
 FALLBACK_DIM = 384
 _shared_model = None
+_model_lock = threading.Lock()
 
 
 class _ChromaFallbackBackend:
@@ -71,6 +73,10 @@ class EmbeddingModel:
             print(f"✅ 回退模型就绪 ({self._backend.name}), 维度: {self._dim}")
 
     @property
+    def name(self) -> str:
+        return self._backend.name
+
+    @property
     def dim(self) -> int:
         return self._dim
 
@@ -89,8 +95,35 @@ def get_embedding_model() -> EmbeddingModel:
     """返回进程级共享模型，避免记忆库与知识库重复加载 ONNX 模型。"""
     global _shared_model
     if _shared_model is None:
-        _shared_model = EmbeddingModel()
+        with _model_lock:
+            if _shared_model is None:
+                _shared_model = EmbeddingModel()
     return _shared_model
+
+
+_warmup_lock = threading.Lock()
+_warmup_future = None
+
+
+def warmup_embedding_async():
+    """Idempotent optional warmup; never blocks callers or process shutdown."""
+    from concurrent.futures import Future
+    global _warmup_future
+    with _warmup_lock:
+        if _warmup_future is None or (_warmup_future.done() and _warmup_future.exception() is not None):
+            future = Future()
+            _warmup_future = future
+            def warm():
+                if not future.set_running_or_notify_cancel():
+                    return
+                try:
+                    model = get_embedding_model()
+                    model.encode("预热")
+                    future.set_result(model)
+                except Exception as exc:
+                    future.set_exception(exc)
+            threading.Thread(target=warm, name="embedding-warmup", daemon=True).start()
+        return _warmup_future
 
 
 # ========== 测试 ==========

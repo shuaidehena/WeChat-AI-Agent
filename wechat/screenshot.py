@@ -4,7 +4,8 @@
 """
 
 import os
-from PIL import Image
+import sys
+from PIL import Image, ImageGrab
 import pyautogui
 
 
@@ -42,11 +43,12 @@ class ScreenCapture:
             if width <= 0 or height <= 0:
                 raise ValueError(f"截图区域无效: width={width}, height={height}")
 
-            print(f"📷 正在截图... 区域: ({left}, {top}) → ({right}, {bottom})")
-            print(f"   尺寸: {width} x {height}")
-
-            self._last_image = pyautogui.screenshot(region=(left, top, width, height))
-            print(f"✅ 截图成功: {width}x{height} 像素")
+            if sys.platform == "win32":
+                self._last_image = ImageGrab.grab(bbox=(left, top, right, bottom), all_screens=True)
+            else:
+                self._last_image = pyautogui.screenshot(region=(left, top, width, height))
+            if os.getenv("WECHAT_VERBOSE_CAPTURE", "0") == "1":
+                print(f"📷 截图成功: ({left}, {top}, {right}, {bottom}), {width}x{height}")
             return self._last_image
 
         except Exception as e:
@@ -74,7 +76,8 @@ class ScreenCapture:
             os.makedirs(os.path.dirname(filepath) or ".", exist_ok=True)
 
             img.save(filepath)
-            print(f"💾 截图已保存: {filepath}")
+            if os.getenv("WECHAT_VERBOSE_CAPTURE", "0") == "1":
+                print(f"💾 截图已保存: {filepath}")
             return True
 
         except Exception as e:
@@ -87,12 +90,14 @@ class ScreenCapture:
         chat_region: dict,
     ) -> tuple[int, int, int, int]:
         """
-        根据窗口坐标和区域偏移量，计算屏幕绝对坐标（裁剪到屏幕范围）
+        根据窗口坐标和区域偏移量计算绝对坐标，保留副屏负坐标。
         """
-        left = max(0, window_rect["left"] + chat_region["left"])
-        top = max(0, window_rect["top"] + chat_region["top"])
-        right = max(0, window_rect["left"] + chat_region["right"])
-        bottom = max(0, window_rect["top"] + chat_region["bottom"])
+        left = window_rect["left"] + chat_region["left"]
+        top = window_rect["top"] + chat_region["top"]
+        right = window_rect["left"] + chat_region["right"]
+        bottom = window_rect["top"] + chat_region["bottom"]
+        if right <= left or bottom <= top:
+            raise ValueError("Invalid capture rectangle")
         return (left, top, right, bottom)
 
 

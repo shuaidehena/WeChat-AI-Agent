@@ -64,17 +64,27 @@ class FriendProfile:
     how_to_talk: list[str] = field(default_factory=list)  # 和TA聊天注意点
     relationship_notes: str = ""      # 认识经过/关系细节
     voice_samples: list[str] = field(default_factory=list)
+    history_records_seen: int | None = None
     history_count: int = 0          # storage 中 friend 消息数（去重后）
     data_source: str = "storage/history"
     updated_time: str = field(default_factory=lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     memory_count: int = 0           # 向量记忆条数
+    model_version: int = 1
+    analysis: dict = field(default_factory=dict)
+    history_coverage: dict = field(default_factory=dict)  # 程序统计，独立于模型返回的结论
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        result = asdict(self)
+        result.update(result.pop("analysis"))
+        return result
 
     @classmethod
     def from_dict(cls, data: dict) -> "FriendProfile":
-        return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
+        from memory.person_model import MODEL_FIELDS
+        values = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
+        if any(key in data for key in MODEL_FIELDS):
+            values["analysis"] = {key: data[key] for key in MODEL_FIELDS if key in data}
+        return cls(**values)
 
     def is_empty(self) -> bool:
         return not any([
@@ -82,5 +92,5 @@ class FriendProfile:
             self.communication_style, self.common_topics,
             self.key_facts, self.recent_summary, self.background,
             self.current_status, self.summary, self.dislikes,
-            self.how_to_talk, self.relationship_notes,
+            self.how_to_talk, self.relationship_notes, self.analysis,
         ])

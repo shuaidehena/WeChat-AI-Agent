@@ -25,7 +25,7 @@ class ContactSwitcher:
     def set_window_rect(self, rect: dict):
         self._window_rect = rect
 
-    def switch_to(self, name: str, contact_y: float, red_dot_y: float = None):
+    def switch_to(self, name: str, contact_y: float = None, red_dot_y: float = None):
         """
         点击联系人，切换到该聊天
 
@@ -42,13 +42,17 @@ class ContactSwitcher:
             self._window_rect, SIDEBAR_REGION
         )
         # 点击联系人名称位置(名称区X=120~180最可靠)
-        click_x = sidebar_abs[0] + 160
-        click_y = sidebar_abs[1] + contact_y  # 直接点OCR识别的名称Y
+        y = contact_y if contact_y is not None else red_dot_y
+        if y is None or not 0 <= y < sidebar_abs[3] - sidebar_abs[1]:
+            return False
+        click_x = sidebar_abs[0] + (sidebar_abs[2] - sidebar_abs[0]) * 0.55
+        click_y = sidebar_abs[1] + y
 
         pyautogui.moveTo(click_x, click_y, duration=0.1)
         pyautogui.click()
-        time.sleep(0.8)
+        time.sleep(0.25)
         print(f"👆 切换到: {name} @({click_x},{click_y})")
+        return True
 
 
 # ========== 测试 ==========

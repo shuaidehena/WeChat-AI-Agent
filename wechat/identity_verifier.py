@@ -39,8 +39,9 @@ class ChatIdentityVerifier:
             True: 标题栏包含该名称，确认身份
             False: 不匹配，需要重试
         """
-        if not self._window_rect:
+        if not self._window_rect or not expected_name or not expected_name.strip():
             return False
+        expected_name = expected_name.strip()
 
         try:
             title_abs = ScreenCapture.get_absolute_region(
@@ -53,6 +54,10 @@ class ChatIdentityVerifier:
                 t = t.strip()
                 if expected_name == t:
                     return True
+                if expected_name.endswith(("...", "…")):
+                    prefix = expected_name[:-3] if expected_name.endswith("...") else expected_name[:-1]
+                    if len(prefix) >= 4 and t.startswith(prefix):
+                        return True
 
             print(f"⚠️ 身份验证失败: 标题栏={texts}, 期望={expected_name}")
             return False

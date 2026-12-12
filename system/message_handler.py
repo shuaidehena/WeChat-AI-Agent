@@ -31,26 +31,28 @@ class MessageHandler:
 
         print(f"\n📨 [Handler] {friend_name}: \"{text[:50]}\"")
 
-        # 同步检索
+        if getattr(self, "_friend_id", None) != friend_id:
+            self.agent.clear_context()
+            self._memory_service.clear_session()
+        self._friend_id = friend_id
         self._memory_service.bind_friend(friend_id, friend_name)
-        memories = self._memory_service.retrieve_and_rank(friend_id, text, limit=10)
-        try:
-            knowledge = self._knowledge.search(text, friend_id, friend_name, limit=4)
-        except Exception as e:
-            print(f"  ⚠️ 个人知识检索跳过: {e}")
-            knowledge = []
+        from system.runner import gather_context
+        context = gather_context(self._memory_service, friend_id, friend_name, text, self._knowledge,
+                                 getattr(self.agent, "style", {}))
+        memories, knowledge = context.get("memories", []), context.get("knowledge", [])
 
         # 生成回复
         try:
-            self.agent.set_friend_info(friend_name, {
-                "name": friend_name,
-                "relation": "",
-                "tags": [],
-            })
+            store = getattr(self._memory_service, "store", None)
+            info = store.get_friend_meta(friend_name, friend_id) if store and friend_id else {}
+            self.agent.set_friend_info(friend_name, info or {})
             agent_result = self.agent.process_message(
                 {"sender": "friend", "content": text},
                 memories=memories,
                 knowledge=knowledge,
+                history_context=context.get("history_context", []),
+                profile_text=context.get("profile_text", ""),
+                style_context=context.get("style_context", {}),
             )
             reply = agent_result.get("reply", "")
         except Exception as e:

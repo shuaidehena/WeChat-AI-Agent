@@ -12,14 +12,16 @@
 
 import os
 import sys
+import json
+import threading
 from datetime import datetime
 
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 from history.storage import HistoryStorage
-from memory.vector_memory import VectorMemory
-from memory.profile_builder import ProfileBuilder
+from memory.vector_memory import VectorMemory, get_chroma_client, get_chroma_lock
+from memory.style_context import load_cached_profile
 from memory.friend_registry import FriendRegistry
 from memory.friend import FriendMemory
 from utils.atomic_io import write_json_atomic
@@ -34,6 +36,8 @@ class MemoryStore:
         if not os.path.isabs(storage_dir):
             storage_dir = os.path.join(base, storage_dir)
         self.storage_dir = storage_dir
+        self._vector_instances = {}
+        self._vector_lock = threading.RLock()
         self.registry = FriendRegistry(storage_dir)
         self.friends = FriendMemory(os.path.join(storage_dir, "friends.json"))
 
@@ -76,7 +80,7 @@ class MemoryStore:
             hist_count = 0
             if fid:
                 try:
-                    hist_count = len(HistoryStorage(fid).load())
+                    hist_count = len(self._history(fid).load())
                 except Exception:
                     pass
             vm_count = chroma_counts.get(f"friend_{fid}", 0) if fid else 0
@@ -96,20 +100,25 @@ class MemoryStore:
         if not os.path.isdir(path):
             return {}
         try:
-            import chromadb
-            from chromadb.config import Settings
-            client = chromadb.PersistentClient(path=path, settings=Settings(anonymized_telemetry=False))
-            return {c.name: c.count() for c in client.list_collections()}
+            with get_chroma_lock():
+                client = get_chroma_client(path)
+                return {c.name: c.count() for c in client.list_collections()}
         except Exception:
             return {}
 
     # ========== chat 层（JSONL）==========
 
+    def _history(self, friend_id):
+        history = HistoryStorage(friend_id)
+        history._path = os.path.join(self.storage_dir, "history", f"{friend_id}.jsonl")
+        os.makedirs(os.path.dirname(history._path), exist_ok=True)
+        return history
+
     def get_chat_history(self, friend_id: str, limit: int = 20) -> list[dict]:
         """近期对话，供 Prompt 使用"""
         if not friend_id:
             return []
-        return HistoryStorage(friend_id).get_recent(limit)
+        return self._history(friend_id).get_recent(limit)
 
     def save_incoming_messages(self, friend_id: str, messages: list) -> int:
         return self.registry.save_incoming_messages(friend_id, messages)
@@ -117,28 +126,33 @@ class MemoryStore:
     def save_reply(self, friend_id: str, reply_text: str) -> bool:
         if not friend_id or not reply_text:
             return False
-        HistoryStorage(friend_id).save([{"sender": "me", "text": reply_text}])
+        self._history(friend_id).save([{"sender": "me", "text": reply_text}])
         return True
 
     def get_full_history(self, friend_id: str) -> list[dict]:
         if not friend_id:
             return []
-        return HistoryStorage(friend_id).load()
+        return self._history(friend_id).load()
 
     # ========== vector 层（ChromaDB）==========
 
     def _vm(self, friend_id: str) -> VectorMemory:
-        return VectorMemory(friend_id)
+        persist_dir = os.path.realpath(os.path.join(self.storage_dir, "vector_db", "chroma"))
+        key = (persist_dir, friend_id)
+        with self._vector_lock:
+            if key not in self._vector_instances:
+                self._vector_instances[key] = VectorMemory(friend_id, persist_dir=persist_dir)
+            return self._vector_instances[key]
 
     def list_memories(self, friend_id: str, limit: int = 100) -> list[dict]:
         if not friend_id:
             return []
         return self._vm(friend_id).list_all(limit=limit)
 
-    def search_memories(self, friend_id: str, query: str, limit: int = 10) -> list[dict]:
+    def search_memories(self, friend_id: str, query: str, limit: int = 10, *, query_embedding: list[float] | None = None) -> list[dict]:
         if not friend_id:
             return []
-        return self._vm(friend_id).search(query, limit=limit)
+        return self._vm(friend_id).search(query, limit=limit, query_embedding=query_embedding)
 
     def delete_memory(self, friend_id: str, mem_id: str) -> bool:
         if not friend_id or not mem_id:
@@ -156,13 +170,24 @@ class MemoryStore:
     def get_profile_text(self, friend_id: str, friend_name: str = "") -> str:
         if not friend_id:
             return ""
-        name = friend_name or self.resolve_display_name(friend_id)
-        return ProfileBuilder(friend_id, name).get_profile_text()
+        name = friend_name or friend_id
+        profile = load_cached_profile(os.path.join(self.storage_dir, "profiles", f"{friend_id}.json"))
+        if not profile:
+            return ""
+        if profile.analysis:
+            return json.dumps(profile.analysis, ensure_ascii=False)
+        if profile.is_empty() and not profile.voice_samples:
+            return ""
+        fields = ("summary", "recent_summary", "relationship", "relationship_notes", "background",
+                  "current_status", "key_facts", "interests", "personality", "communication_style",
+                  "common_topics", "dislikes", "how_to_talk", "voice_samples")
+        return json.dumps({"name": profile.name or name, **{key: getattr(profile, key)
+                           for key in fields if getattr(profile, key)}}, ensure_ascii=False)
 
     # ========== meta 层 ==========
 
-    def get_friend_meta(self, chinese_name: str) -> dict | None:
-        return self.friends.get_friend(chinese_name)
+    def get_friend_meta(self, chinese_name: str, friend_id: str = "") -> dict | None:
+        return self.friends.get_friend(chinese_name, friend_id)
 
     # ========== audit 层（调试日志）==========
 

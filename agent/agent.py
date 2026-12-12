@@ -8,6 +8,10 @@ Agent 核心模块
 """
 
 import sys
+import time
+import threading
+from copy import deepcopy
+from agent.reply_result import parse_reply
 from agent.decision import ReplyDecision
 from agent.context import ConversationContext
 from agent.prompt import PromptBuilder
@@ -19,6 +23,9 @@ from utils.privacy import display_text
 
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+
+_fallback_state_lock = threading.RLock()
 
 
 class ChatAgent:
@@ -39,6 +46,7 @@ class ChatAgent:
             style:     聊天风格
             auto_send: 是否自动发送到微信
         """
+        self._state_lock = threading.RLock()
         self.profile = profile or {}
         self.style = style or {}
         self.auto_send = auto_send
@@ -60,10 +68,26 @@ class ChatAgent:
         self._cooldown_rounds = 0   # 0=每条都回
         self._cooldown_remaining = 0
         self._last_replied_content = ""  # 上一轮回复的内容（精确去重）
+        self._reply_result = {}
 
     # ========== 主入口 ==========
 
-    def process_message(
+    def process_message(self, message, memories=None, profile_text="", history_context=None,
+                        screen_messages=None, style_context=None, knowledge=None) -> dict:
+        # Serialize state and sends for this agent, including duplicate detection.
+        with getattr(self, "_state_lock", _fallback_state_lock):
+            started = time.perf_counter()
+            self._timings = {"prompt_ms": 0.0, "llm_ms": 0.0, "send_ms": 0.0}
+            result = self._process_message(message, memories, profile_text, history_context,
+                                           screen_messages, style_context, knowledge)
+            self._timings["total_ms"] = (time.perf_counter() - started) * 1000
+            result["timings_ms"] = {key: round(value, 2) for key, value in self._timings.items()}
+            result.setdefault("guard_reason", "")
+            config = getattr(self.llm, "config", None)
+            result["model_used"] = config.get("chat").model if config else ""
+            return result
+
+    def _process_message(
         self,
         message,
         memories: list[str] = None,
@@ -104,6 +128,9 @@ class ChatAgent:
 
         # 1. 判断是否需要回复
         need_reply = self.decision.should_reply(message)
+        previous = ReplyGuard.strip_prefix(getattr(self, "_last_replied_content", ""))
+        if previous and ReplyGuard.strip_prefix(content) == previous:
+            need_reply = False
 
         # 2. 记录到上下文（无论是否回复都记录）
         self.context.add_message(message)
@@ -111,6 +138,7 @@ class ChatAgent:
         # 3-4. 只构建一次完整 Prompt 并生成回复
         prompt = ""
         reply = ""
+        self._reply_result = {}
         if need_reply:
             reply, prompt = self._generate_reply(
                 message=message,
@@ -125,13 +153,24 @@ class ChatAgent:
         # 5. 安全检查 + 发送 + 日志
         sent = False
         outgoing = reply
-        if need_reply and reply:
+        reason = ""
+        if reply.startswith(("[错误]", "[配置错误]")):
+            status, reason = "error", reply
+        elif need_reply and reply and previous == ReplyGuard.strip_prefix(reply):
+            status, reason = "blocked", "与上一条回复完全相同"
+        elif self._reply_result.get("needs_context"):
+            status = "needs_context"
+        elif need_reply and reply:
             ok, reason = self.guard.check(reply)
             if ok and self.auto_send:
                 outgoing = WeChatSender.format_outgoing(reply)
                 ok, reason = self.guard.check(outgoing)
                 if ok:
+                    send_started = time.perf_counter()
                     sent = self.sender.send(outgoing, expected_name=self._friend_name)
+                    self._timings["send_ms"] = (time.perf_counter() - send_started) * 1000
+                    if not sent:
+                        reason = "发送失败或发送前校验未通过"
                     status = "sent" if sent else "failed"
                     if sent:
                         self.context.add_message({"sender": "我", "content": outgoing})
@@ -164,6 +203,9 @@ class ChatAgent:
             "context_size": self.context.size(),
             "sent": sent,
             "status": status,
+            "guard_reason": reason if status in ("error", "blocked", "failed") else "",
+            "alternative": self._reply_result.get("alternative", ""),
+            "clarification": self._reply_result.get("clarification", ""),
         }
 
         print(f"  → need_reply={need_reply}, reply={display_text(result['reply'], 40)}, status={status}")
@@ -172,16 +214,13 @@ class ChatAgent:
     # ========== 好友信息 ==========
 
     def set_friend_info(self, friend_name: str, info: dict):
-        """
-        设置当前聊天对象的信息
-
-        Args:
-            friend_name: 好友名称
-            info: {"relation":"同学","tags":[...],"notes":[...]}
-        """
-        self._friend_name = friend_name
-        self._friend_info = info
-        self._friend_info["name"] = friend_name
+        """设置当前对象；保留调用方字典，并隔离不同对象的去重状态。"""
+        with getattr(self, "_state_lock", _fallback_state_lock):
+            if self._friend_name != friend_name:
+                self._last_replied_content = ""
+            self._friend_name = friend_name
+            self._friend_info = deepcopy(info)
+            self._friend_info["name"] = friend_name
 
     def set_window_rect(self, rect: dict):
         """设置微信窗口坐标（用于定位输入框）"""
@@ -204,9 +243,12 @@ class ChatAgent:
 
     def clear_context(self):
         """清空上下文（切换聊天对象时调用）"""
-        self.context.clear()
-        self._friend_info = {}
-        self._friend_name = ""
+        with getattr(self, "_state_lock", _fallback_state_lock):
+            self.context.clear()
+            self._last_replied_content = ""
+            self._cooldown_remaining = 0
+            self._friend_info = {}
+            self._friend_name = ""
 
     # ========== 内部方法 ==========
 
@@ -221,6 +263,7 @@ class ChatAgent:
         knowledge: list[dict] = None,
     ) -> tuple[str, str]:
         """生成回复：构建 Prompt → 调用 LLM"""
+        prompt_started = time.perf_counter()
         prompt = self.prompt_builder.build(
             message=message,
             context=self.context.get_recent_messages(count=20),
@@ -235,9 +278,18 @@ class ChatAgent:
             style_context=style_context,
             friend_name=self._friend_name,
             personal_style=self._load_personal_style(),
+            conversation_goal=getattr(self, "conversation_goal", ""),
+            include_alternative=not self.auto_send,
         )
         self._save_prompt_debug(prompt, history_context, screen_messages)
-        return self.llm.chat(prompt, task="chat"), prompt
+        self._timings["prompt_ms"] = (time.perf_counter() - prompt_started) * 1000
+        llm_started = time.perf_counter()
+        raw = self.llm.chat(prompt, task="chat", json_mode=True)
+        self._timings["llm_ms"] = (time.perf_counter() - llm_started) * 1000
+        if raw.startswith(("[错误]", "[配置错误]")):
+            return raw, prompt
+        self._reply_result = parse_reply(raw)
+        return self._reply_result["reply"], prompt
 
     def _load_personal_style(self):
         """加载个人风格模型"""
@@ -305,8 +357,8 @@ if __name__ == "__main__":
     )
     class FakeLLM:
         @staticmethod
-        def chat(prompt, task="chat"):
-            return "测试回复"
+        def chat(prompt, task="chat", **kwargs):
+            return '{"reply":"测试回复","alternative":"","needs_context":false,"clarification":""}'
 
     agent.llm = FakeLLM()
     class FakeLogger:

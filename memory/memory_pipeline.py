@@ -71,13 +71,11 @@ class MemoryPipeline:
             return {"saved": False, "memory": None, "reason": "not_memory"}
 
         # 1.5. 质量过滤 → 分类 + 调整重要度
-        quality = self.quality_filter.filter(item.content, item.type)
+        quality = self.quality_filter.filter(item.content, item.type, importance=item.importance)
         if quality is None:
             return {"saved": False, "memory": item, "reason": "low_quality"}
         item.type = quality["type"]
-        item.importance = self.importance_calc.calculate(
-            quality["type"], item.content, quality["importance"]
-        )
+        item.importance = quality["importance"]
 
         # 2. 相似记忆检测 → 去重 / 强化 / supersede
         similar = self._find_similar(item.content)

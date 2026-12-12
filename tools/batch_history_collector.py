@@ -1,9 +1,8 @@
-"""批量采集微信侧边栏当前可见会话，并为个人联系人生成画像。
+"""扫描微信侧边栏会话，从本机聊天归档导出并生成画像。
 
 用法:
   python tools/batch_history_collector.py
-  python tools/batch_history_collector.py --max-scrolls 100
-  python tools/batch_history_collector.py --limit 1 --max-scrolls 3  # 小范围验证
+  python tools/batch_history_collector.py --limit 1  # 小范围验证
 """
 
 from __future__ import annotations
@@ -23,22 +22,19 @@ if sys.platform == "win32":
 
 import pygetwindow as gw
 import pyautogui
+from pywinauto import Desktop
 
-from config.settings import SIDEBAR_REGION
 from context.title_name_validator import TitleNameValidator
 from memory.friend_history_reader import FriendHistoryReader
 from memory.profile_builder import ProfileBuilder
 from tools.history_collector import HistoryCollector
 from utils.atomic_io import write_json_atomic
-from wechat.contact_list import ContactList
-from wechat.contact_switcher import ContactSwitcher
-from wechat.ocr import OCRReader
-from wechat.screenshot import ScreenCapture
 from wechat.window import WeChatWindow
 
 
 PROGRESS_PATH = os.path.join("storage", "batch_history_progress.json")
 INVENTORY_PATH = os.path.join("storage", "sidebar_conversations.json")
+COLLECTOR_SOURCE = "wechatmsg_db"
 
 
 def _load_progress() -> dict:
@@ -73,9 +69,10 @@ def _is_group(name: str) -> bool:
 
 def _scroll_sidebar(rect: dict, *, upward: bool, times: int) -> None:
     """在会话列表内滚动，避免误滚聊天正文。"""
-    sidebar = ScreenCapture.get_absolute_region(rect, SIDEBAR_REGION)
-    x = sidebar[0] + int((sidebar[2] - sidebar[0]) * 0.72)
-    y = sidebar[1] + int((sidebar[3] - sidebar[1]) * 0.55)
+    width = rect["right"] - rect["left"]
+    height = rect["bottom"] - rect["top"]
+    x = rect["left"] + min(210, int(width * 0.25))
+    y = rect["top"] + int(height * 0.55)
     pyautogui.moveTo(x, y, duration=0.1)
     amount = 120 if upward else -80
     for _ in range(max(1, times)):
@@ -84,15 +81,56 @@ def _scroll_sidebar(rect: dict, *, upward: bool, times: int) -> None:
     time.sleep(0.7)
 
 
+def _scan_sidebar(wechat: WeChatWindow, rect: dict) -> dict[str, dict]:
+    """Read only visible conversation rows from WeChat's accessibility list."""
+    window = Desktop(backend="uia").window(handle=wechat._window._hWnd)
+    lists = [
+        element for element in window.descendants(control_type="List")
+        if element.element_info.name == "会话"
+    ]
+    if len(lists) != 1:
+        raise RuntimeError("无法唯一定位微信侧边栏会话列表")
+    contacts: dict[str, dict] = {}
+    for row in lists[0].descendants(control_type="ListItem"):
+        bounds = row.rectangle()
+        if (bounds.bottom <= rect["top"] + 50
+                or bounds.top >= rect["bottom"]
+                or bounds.left >= rect["left"] + 270):
+            continue
+        text_nodes = []
+        for child in row.descendants(control_type="Text"):
+            name = child.window_text().strip()
+            if name:
+                box = child.rectangle()
+                text_nodes.append((box.top, box.left, name))
+        text_nodes.sort()
+        if not text_nodes:
+            continue
+        name = text_nodes[0][2]
+        preview = " ".join(
+            item[2] for item in text_nodes[1:]
+            if item[0] > text_nodes[0][0] + 12
+        )
+        key = name if name not in contacts else f"{name}#{bounds.top}"
+        contacts[key] = {
+            "y": bounds.top - rect["top"],
+            "preview": preview,
+        }
+    return contacts
+
+
 def _conversation_key(name: str, preview: str) -> str:
     """跨侧边栏页面保持稳定的会话键；Y 坐标会随滚动变化，不能参与。"""
     return f"{name.strip()}|{preview.strip()}"
 
 
-def main() -> int:
+def main(argv=None, *, report=None, summary=None) -> int:
     parser = argparse.ArgumentParser(description="批量采集侧边栏可见聊天并生成画像")
-    parser.add_argument("--max-scrolls", type=int, default=300)
-    parser.add_argument("--scroll-amount", type=int, default=240)
+    parser.add_argument("--max-scrolls", type=int, default=300,
+                        help=argparse.SUPPRESS)
+    parser.add_argument("--scroll-amount", type=int, default=240,
+                        help=argparse.SUPPRESS)
+    parser.add_argument("--account-dir", help="微信账号数据目录（多账号时必填）")
     parser.add_argument("--limit", type=int, default=0, help="仅处理前 N 个，0=全部")
     parser.add_argument(
         "--sidebar-pages", type=int, default=50,
@@ -104,22 +142,24 @@ def main() -> int:
     )
     parser.add_argument("--force", action="store_true", help="重新处理已完成会话")
     parser.add_argument("--no-profiles", action="store_true", help="只采集，不生成画像")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     codex_window = _hide_codex_window()
     progress = _load_progress()
     try:
         wechat = WeChatWindow()
-        if not wechat.find() or not wechat.activate():
+        if not wechat.find():
+            print("❌ 无法找到微信窗口")
+            return 1
+        for _ in range(3):
+            if wechat.activate():
+                break
+            time.sleep(0.2)
+        else:
             print("❌ 无法激活微信窗口")
             return 1
         rect = wechat.get_rectangle()
 
-        contact_list = ContactList()
-        contact_list.set_window_rect(rect)
-        switcher = ContactSwitcher()
-        switcher.set_window_rect(rect)
-        shared_ocr = OCRReader()
         validator = TitleNameValidator()
         success = profiles = skipped = failed = 0
 
@@ -132,7 +172,9 @@ def main() -> int:
         stop_requested = False
 
         for sidebar_page in range(1, args.sidebar_pages + 1):
-            contacts = contact_list.scan()
+            if report:
+                report(f"正在检查第 {sidebar_page} 屏会话，已提取 {success}，跳过 {skipped}，失败 {failed}")
+            contacts = _scan_sidebar(wechat, rect)
             if not contacts:
                 if sidebar_page == 1:
                     print("❌ 侧边栏未识别到会话")
@@ -161,6 +203,8 @@ def main() -> int:
                     continue
                 seen_conversations.add(stable_key)
                 handled += 1
+                if report:
+                    report(f"正在处理第 {handled} 个会话，已提取 {success}，跳过 {skipped}，失败 {failed}")
                 inventory.append({
                     "sidebar_page": sidebar_page,
                     "ocr_name": ocr_name,
@@ -172,7 +216,8 @@ def main() -> int:
                 row_key = stable_key
                 legacy_key = f"{int(info['y'])}:{ocr_name}"
                 prior = progress.get(row_key) or progress.get(legacy_key, {})
-                if not args.force and prior.get("status") == "done":
+                if (not args.force and prior.get("status") == "done"
+                        and prior.get("source") == COLLECTOR_SOURCE):
                     print(f"\n[{handled}] ⏭ 已完成: {prior.get('name', ocr_name)}")
                     skipped += 1
                     continue
@@ -182,6 +227,7 @@ def main() -> int:
                     print(f"  ⏭ 系统/服务会话跳过: {ocr_name}")
                     progress[row_key] = {
                         "status": "done",
+                        "source": COLLECTOR_SOURCE,
                         "ocr_name": ocr_name,
                         "name": ocr_name,
                         "history_lines": 0,
@@ -193,13 +239,12 @@ def main() -> int:
                     continue
 
                 try:
-                    switcher.switch_to(ocr_name, info["y"])
                     collector = HistoryCollector(
                         max_scrolls=args.max_scrolls,
                         scroll_amount=args.scroll_amount,
-                        ocr_reader=shared_ocr,
                     )
-                    collector.collect()
+                    collector.collect(
+                        contact_name=ocr_name, account_dir=args.account_dir)
                     actual_name = collector.chat_partner
                     friend_id = collector.friend_id
                     total = collector.file_count()
@@ -242,6 +287,7 @@ def main() -> int:
 
                 progress[row_key] = {
                     "status": "done" if complete else "partial",
+                    "source": COLLECTOR_SOURCE,
                     "ocr_name": ocr_name,
                     "name": actual_name,
                     "friend_id": friend_id,
@@ -269,6 +315,8 @@ def main() -> int:
         print(f"历史目录: {os.path.abspath(os.path.join('storage', 'history'))}")
         print(f"画像目录: {os.path.abspath(os.path.join('storage', 'profiles'))}")
         print("=" * 60)
+        if summary is not None:
+            summary.update(success=success, skipped=skipped, failed=failed)
         return 0 if failed == 0 else 3
     except KeyboardInterrupt:
         print("\n⚠️ 已中断，当前进度已保存，下次运行会续采")

@@ -4,8 +4,12 @@
 """
 
 import time
+import os
+import threading
 import pyautogui
 import pyperclip
+
+_clipboard_lock = threading.RLock()
 
 
 class Keyboard:
@@ -15,7 +19,7 @@ class Keyboard:
     避免 pyautogui typewrite 不支持中文的问题。
     """
 
-    def __init__(self, interval: float = 0.05):
+    def __init__(self, interval: float = 0.05, send_hotkey: str | None = None):
         """
         初始化键盘控制器
 
@@ -23,6 +27,9 @@ class Keyboard:
             interval: 操作间隔（秒），太快可能导致输入丢失
         """
         self.interval = interval
+        self.send_hotkey = (send_hotkey if send_hotkey is not None else os.getenv("WECHAT_SEND_HOTKEY", "enter")).lower().strip()
+        if self.send_hotkey not in ("enter", "ctrl+enter"):
+            raise ValueError("send_hotkey must be enter or ctrl+enter")
         # 启用安全模式：鼠标移到屏幕四角会触发异常
         pyautogui.FAILSAFE = True
 
@@ -39,19 +46,28 @@ class Keyboard:
         Returns:
             bool: 是否成功
         """
-        try:
-            # 复制到剪贴板
-            pyperclip.copy(text)
-            time.sleep(self.interval)
-
-            # Ctrl + V 粘贴
-            pyautogui.hotkey("ctrl", "v")
-            time.sleep(self.interval)
-
-            return True
-        except Exception as e:
-            print(f"❌ 文本输入失败: {e}")
-            return False
+        with _clipboard_lock:
+            previous = None
+            try:
+                previous = pyperclip.paste()
+            except Exception:
+                pass  # A non-text clipboard must not prevent a text send.
+            try:
+                pyperclip.copy(text)
+                time.sleep(self.interval)
+                pyautogui.hotkey("ctrl", "v", _pause=False)
+                # Let the target consume the clipboard before restoring it.
+                time.sleep(max(self.interval, 0.06))
+                return True
+            except Exception as e:
+                print(f"❌ 文本输入失败: {e}")
+                return False
+            finally:
+                if isinstance(previous, str):
+                    try:
+                        pyperclip.copy(previous)
+                    except Exception:
+                        pass
 
     def press_enter(self) -> bool:
         """
@@ -62,7 +78,10 @@ class Keyboard:
         """
         try:
             time.sleep(self.interval)
-            pyautogui.press("enter")
+            if self.send_hotkey == "ctrl+enter":
+                pyautogui.hotkey("ctrl", "enter", _pause=False)
+            else:
+                pyautogui.press("enter", _pause=False)
             return True
         except Exception as e:
             print(f"❌ 按键失败: {e}")

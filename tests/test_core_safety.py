@@ -3,11 +3,14 @@ from agent.prompt import PromptBuilder
 from listener.chat_tracker import ChatTracker
 from personal.style_schema import PersonalStyle
 from system.runner import AgentRunner
-from tools.history_collector import HistoryCollector
+from history import sqlite_archive as wechatmsg_db
+from history.sqlite_archive import WeChatDBError, _row_to_record, resolve_contact
 from wechat.sender import WeChatSender
 from PIL import Image, ImageDraw
+import sqlite3
 import threading
 import time
+import pytest
 
 
 def msg(text: str, y: float) -> Message:
@@ -87,33 +90,61 @@ def test_prompt_marks_message_untrusted_and_omits_cross_chat_samples():
     assert "秘密答案" not in prompt
 
 
-def test_history_overlap_preserves_later_repeated_text():
-    existing = [
-        {"sender": "friend", "text": "你好"},
-        {"sender": "me", "text": "你好"},
-    ]
-    current = [
-        {"sender": "me", "text": "你好"},
-        {"sender": "friend", "text": "你好"},
-    ]
-    assert HistoryCollector._sequence_overlap(existing, current) == 1
+def test_database_contact_match_rejects_partial_and_ambiguous_names():
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE Contact (UserName TEXT, Remark TEXT, NickName TEXT)")
+    db.executemany("INSERT INTO Contact VALUES (?, ?, ?)", [
+        ("wxid_one", "周慧萍", "小周"),
+        ("wxid_two", "周慧萍同事", "另一人"),
+    ])
+    assert resolve_contact(db, name="周慧萍") == ("wxid_one", "周慧萍")
+    with pytest.raises(WeChatDBError):
+        resolve_contact(db, name="周慧")
+    db.execute("INSERT INTO Contact VALUES (?, ?, ?)",
+               ("wxid_three", "周慧萍", "同名联系人"))
+    with pytest.raises(WeChatDBError):
+        resolve_contact(db, name="周慧萍")
+    assert resolve_contact(db, wxid="wxid_one")[0] == "wxid_one"
+    db.close()
 
 
-def test_history_reverse_overlap_ignores_clipped_previous_prefix():
-    previous = [
-        {"sender": "friend", "text": "顶部残片"},
-        {"sender": "friend", "text": "下午应该都不去了"},
-        {"sender": "me", "text": "我下午晚上都有空"},
-        {"sender": "friend", "text": "去散步"},
-        {"sender": "me", "text": "这么大太阳"},
-    ]
-    current = [
-        {"sender": "friend", "text": "更早消息"},
-        {"sender": "friend", "text": "下午应该都不去了"},
-        {"sender": "me", "text": "我下午晚上都有空"},
-        {"sender": "friend", "text": "去散步"},
-    ]
-    assert HistoryCollector._reverse_page_overlap(current, previous) == 3
+def test_database_message_maps_sender_and_preserves_server_id():
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    row = db.execute(
+        "SELECT 1 AS localId, 123 AS MsgSvrID, 1 AS Type, 0 AS SubType, "
+        "0 AS IsSender, 1793500000 AS CreateTime, '你好' AS StrContent, "
+        "NULL AS DisplayContent, NULL AS CompressContent, "
+        "NULL AS BytesExtra"
+    ).fetchone()
+    record, failed = _row_to_record(row, "wxid_one", "MSG4.db")
+    assert not failed
+    assert record["sender"] == "friend"
+    assert record["text"] == "你好"
+    assert record["server_id"] == 123
+    db.close()
+
+
+def test_database_import_backs_up_ocr_and_rejects_another_wxid(tmp_path, monkeypatch):
+    monkeypatch.setattr(wechatmsg_db, "STORAGE", tmp_path)
+    path = tmp_path / "history" / "friend.jsonl"
+    path.parent.mkdir()
+    old = '{"sender":"friend","text":"旧 OCR 记录"}\n'
+    path.write_text(old, encoding="utf-8")
+    records = [{
+        "time": "2026-11-01T14:00:00+08:00",
+        "sender": "friend", "text": "新记录",
+        "source": "wechatmsg_db", "wxid": "wxid_one",
+    }]
+    wechatmsg_db.save_history(
+        "friend", records, {"wxid": "wxid_one", "message_count": 1})
+    backups = list((tmp_path / "history" / "backup").glob("friend-*.jsonl"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == old
+    with pytest.raises(WeChatDBError):
+        wechatmsg_db.save_history(
+            "friend", records, {"wxid": "wxid_other", "message_count": 1})
+    assert '"wxid": "wxid_one"' in path.read_text(encoding="utf-8")
 
 
 def test_invalid_friend_id_is_rejected():
@@ -163,7 +194,11 @@ def test_english_wechat_window_is_detected(monkeypatch):
     from types import SimpleNamespace
     import wechat.window as window_module
 
-    english_window = SimpleNamespace(title="WeChat")
+    import psutil
+    import win32process
+    english_window = SimpleNamespace(title="WeChat", _hWnd=12)
+    monkeypatch.setattr(win32process, "GetWindowThreadProcessId", lambda handle: (1, 20))
+    monkeypatch.setattr(psutil, "Process", lambda pid: SimpleNamespace(name=lambda: "WeChat.exe"))
     monkeypatch.setattr(window_module.gw, "getAllWindows", lambda: [english_window])
     window = window_module.WeChatWindow()
     assert window.is_running()

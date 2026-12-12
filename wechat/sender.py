@@ -11,6 +11,7 @@
 """
 
 import sys
+import os
 import time
 from collections.abc import Callable
 import pyautogui
@@ -32,10 +33,11 @@ class WeChatSender:
 
     OUTGOING_PREFIX = "[自动回复]:"
     # 历史前缀 + 全角冒号变体，用于 OCR 回读时识别「自己的消息」
-    OUTGOING_PREFIXES = ("[自动回复]:", "机器人:", "机器人：")
+    OUTGOING_PREFIXES = ("[自动回复]:", "[自动回复]：", "【自动回复】:", "【自动回复】：", "机器人:", "机器人：")
 
-    def __init__(self):
-        self.keyboard = Keyboard(interval=0.08)
+    def __init__(self, outgoing_prefix: str | None = None, send_hotkey: str | None = None):
+        self.keyboard = Keyboard(interval=0.02, send_hotkey=send_hotkey)
+        self.outgoing_prefix = os.getenv("WECHAT_OUTGOING_PREFIX", self.OUTGOING_PREFIX) if outgoing_prefix is None else outgoing_prefix
         self._window_rect = None
         self._wechat = None
         self._pre_send_guard: Callable[[str], bool] | None = None
@@ -67,7 +69,17 @@ class WeChatSender:
             print("⚠️ 消息为空，跳过发送")
             return False
 
-        text = self.format_outgoing(text)
+        # Older callers preformat with the class default before calling send().
+        # An explicit custom/empty prefix must still control the actual payload.
+        if self.outgoing_prefix != self.OUTGOING_PREFIX:
+            text = text.strip()
+            for prefix in self.OUTGOING_PREFIXES:
+                if text.startswith(prefix):
+                    text = text[len(prefix):].lstrip()
+                    break
+        text = self.format_outgoing(text, prefix=self.outgoing_prefix)
+        if not text:
+            return False
 
         try:
             # 1. 激活微信并刷新坐标（LLM 耗时期间焦点常丢失）
@@ -98,8 +110,6 @@ class WeChatSender:
             if not self.keyboard.write(text):
                 return False
 
-            time.sleep(0.15)
-
             # 5. 发送前再次确认焦点在输入框
             if not self._click_input_area(fine_tune=True):
                 print("⚠️ 发送前输入框焦点复核失败，发送中止")
@@ -109,7 +119,6 @@ class WeChatSender:
             if not self.keyboard.press_enter():
                 return False
 
-            time.sleep(0.2)
             print(f"✅ 微信已发送: {display_text(text)}")
             return True
 
@@ -126,23 +135,27 @@ class WeChatSender:
         return any(text.startswith(prefix) for prefix in cls.OUTGOING_PREFIXES)
 
     @classmethod
-    def format_outgoing(cls, text: str) -> str:
+    def format_outgoing(cls, text: str, prefix: str | None = None) -> str:
         """发送前统一加前缀，避免重复添加"""
         text = (text or "").strip()
         if not text:
             return ""
-        if cls.is_auto_reply(text):
+        if prefix is None:
+            prefix = os.getenv("WECHAT_OUTGOING_PREFIX", cls.OUTGOING_PREFIX)
+        if cls.is_auto_reply(text) or (prefix and text.startswith(prefix)):
             return text
-        return f"{cls.OUTGOING_PREFIX}{text}"
+        return f"{prefix}{text}"
 
     def _ensure_wechat_focus(self) -> bool:
         """激活微信窗口并刷新坐标"""
         if self._wechat:
-            if not self._wechat.is_running():
+            ensure = getattr(self._wechat, "ensure_connected", None)
+            if not (ensure() if callable(ensure) else self._wechat.is_running()):
                 print("⚠️ 微信窗口未运行")
                 return False
-            self._wechat.activate()
-            time.sleep(0.35)
+            if not self._wechat.activate():
+                return False
+            time.sleep(0.12)
             self._window_rect = self._wechat.get_rectangle()
             return self._window_rect.get("width", 0) > 0
 
@@ -152,23 +165,6 @@ class WeChatSender:
         """点击输入框区域获取焦点"""
         if not self._window_rect:
             print("⚠️ 未设置窗口坐标，无法定位输入框")
-            return False
-
-    def _input_is_empty(self) -> bool:
-        """通过输入区截图 OCR 检查草稿；检测失败时按非空处理。"""
-        if not self._window_rect:
-            return False
-        try:
-            from wechat.ocr import OCRReader
-
-            if self._ocr is None:
-                self._ocr = OCRReader()
-            region = ScreenCapture.get_absolute_region(self._window_rect, INPUT_REGION)
-            image = ScreenCapture().capture(region)
-            texts = [str(t).strip() for t in self._ocr.recognize_image(image)]
-            return not any(texts)
-        except Exception as e:
-            print(f"⚠️ 输入框草稿检查失败: {e}")
             return False
 
         try:
@@ -182,17 +178,41 @@ class WeChatSender:
             cx = (left + right) // 2
             cy = (top + bottom) // 2
 
-            duration = 0.05 if fine_tune else 0.15
-            pyautogui.moveTo(cx, cy, duration=duration)
+            pyautogui.moveTo(cx, cy, duration=0)
             pyautogui.click()
-            if not fine_tune:
-                time.sleep(0.1)
-                pyautogui.click()
-            time.sleep(0.15)
             return True
 
         except Exception as e:
             print(f"⚠️ 点击输入框失败: {e}")
+            return False
+
+    def _input_is_empty(self) -> bool:
+        """通过输入区截图 OCR 检查草稿；检测失败时按非空处理。"""
+        if not self._window_rect:
+            return False
+        try:
+            from wechat.ocr import OCRReader
+            from PIL import Image
+
+            region = ScreenCapture.get_absolute_region(self._window_rect, INPUT_REGION)
+            image = ScreenCapture().capture(region)
+            if isinstance(image, Image.Image):
+                if image.height > 80:
+                    image = image.crop((0, 0, image.width, image.height - 36))
+                # PIL extrema runs in C; inspect every pixel so tiny drafts survive.
+                image = image.convert("RGB")
+                extrema = image.getextrema()
+                if all(low == high for low, high in extrema):
+                    color = [low for low, high in extrema]
+                    # Restrict the shortcut to known neutral light/dark backgrounds.
+                    if max(color) - min(color) < 18 and (min(color) >= 200 or 20 <= min(color) <= 85):
+                        return True
+            if self._ocr is None:
+                self._ocr = OCRReader()
+            texts = [str(t).strip() for t in self._ocr.recognize_image(image, raise_on_error=True)]
+            return not any(texts)
+        except Exception as e:
+            print(f"⚠️ 输入框草稿检查失败: {e}")
             return False
 
     @staticmethod

@@ -1,8 +1,5 @@
 """
-从 storage/history/{friend_id}.jsonl 提取好友（friend）消息
-
-每个 jsonl = 与一个好友的完整聊天记录
-提取 sender=friend 的消息，去重 + 过滤 OCR 噪音
+从单个联系人的 JSONL 提取双方原话。只有兼容旧接口的统计列表会去重、过滤。
 """
 
 import sys
@@ -14,6 +11,7 @@ if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 from memory.content_filter import clean_for_memory, is_memory_noise
+from memory.person_model import message_source_id
 
 DATE_RE = re.compile(r"^\d{4}年\d{1,2}月\d{1,2}日")
 TIME_RE = re.compile(r"^(昨天|今天|星期)?\s*\d{1,2}:\d{2}")
@@ -50,18 +48,34 @@ class FriendHistoryReader:
         if not os.path.exists(self._path):
             return self._empty()
 
-        raw_lines = self._read_lines()
         friend_msgs = []
         all_history = []
         seen_friend: set[str] = set()
         raw_friend = 0
+        analysis_history = []
         prev = None
+        total_lines = 0
+        wxid = None
 
-        for msg in raw_lines:
-            sender = msg.get("sender", "friend")
-            text = clean_for_memory(
-                str(msg.get("text") or msg.get("content", "")).strip()
-            )
+        for msg in self._read_lines():
+            total_lines += 1
+            if msg.get("friend_id") and msg["friend_id"] != self.friend_id:
+                raise ValueError("聊天记录与所选联系人不符，请核对后重新提取")
+            if msg.get("wxid"):
+                if wxid and wxid != msg["wxid"]:
+                    raise ValueError("聊天记录含多个微信联系人，请重新提取")
+                wxid = msg["wxid"]
+            # 微信数据库里的媒体仅有可见占位符。不要把附件、XML、账号等原始字段送给模型。
+            raw_text = str(msg.get("text") or msg.get("content") or "")
+            sender = {"我": "me", "对方": "friend"}.get(msg.get("sender"), msg.get("sender"))
+            if raw_text.strip() and sender in ("me", "friend"):
+                analysis_history.append({"text": raw_text, "sender": sender,
+                    "time": str(msg.get("time") or msg.get("timestamp") or ""), "friend_id": self.friend_id,
+                    "source_id": msg.get("_source_id"), "type": msg.get("type")})
+            if (msg.get("source") == "wechatmsg_db"
+                    and msg.get("type") != 1):
+                continue
+            text = clean_for_memory(raw_text)
             if not text:
                 continue
 
@@ -87,26 +101,27 @@ class FriendHistoryReader:
         return {
             "friend_messages": friend_msgs,
             "all_history": all_history,
+            "analysis_history": analysis_history,
             "raw_friend_count": raw_friend,
             "unique_friend_count": len(friend_msgs),
-            "total_lines": len(raw_lines),
+            "total_lines": total_lines,
         }
 
-    def _read_lines(self) -> list[dict]:
-        records = []
-        try:
-            with open(self._path, "r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        records.append(json.loads(line))
-                    except json.JSONDecodeError:
-                        continue
-        except IOError:
-            pass
-        return records
+    def _read_lines(self):
+        # 流式读取，避免把数据库导出中的所有附件字段也保留在内存中。
+        # 读取中断或 JSON 损坏时不能用残缺的记录覆盖先前的完整画像。
+        with open(self._path, "r", encoding="utf-8-sig") as f:
+            for number, line in enumerate(f, 1):
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"聊天记录第 {number} 行损坏，请重新提取") from exc
+                if not isinstance(row, dict):
+                    raise ValueError(f"聊天记录第 {number} 行格式错误，请重新提取")
+                row["_source_id"] = message_source_id(self.friend_id, row, number)
+                yield row
 
     def _is_valid_friend_message(self, text: str) -> bool:
         if not text or len(text) < self.MIN_LEN:
@@ -132,6 +147,7 @@ class FriendHistoryReader:
         return {
             "friend_messages": [],
             "all_history": [],
+            "analysis_history": [],
             "raw_friend_count": 0,
             "unique_friend_count": 0,
             "total_lines": 0,

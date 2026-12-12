@@ -1,5 +1,8 @@
 # 环境变量（含 API Key）
 .env
+.env.*
+!.env.example
+.venv/
 
 # Python
 __pycache__/
@@ -18,6 +21,21 @@ logs/
 
 # 缓存数据
 storage/
+archives/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.jsonl
+desktop/web/tests/artifacts/
+
+# Machine-local integrations and diagnostic notes
+/history/wechatmsg_db.py
+/third_party/wechatmsg/
+/docs/桌面界面测试记录-2026-11-10.md
+/docs/聊天提取启动阻塞排查-2026-11-10.md
+/docs/画像流程优化记录-2026-11-10.md
 
 # 本机窗口坐标
 config/chat_region.json

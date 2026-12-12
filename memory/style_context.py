@@ -16,7 +16,40 @@ if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 from memory.profile import FriendProfile
-from memory.profile_builder import ProfileBuilder
+from pathlib import Path
+import json
+import threading
+from copy import deepcopy
+from memory.profile_reviews import load_reviews, reviewed_model, review_path
+
+
+_profile_cache = {}
+_profile_lock = threading.RLock()
+
+
+def file_signature(path):
+    try:
+        stat = Path(path).stat()
+        return stat.st_mtime_ns, stat.st_size, stat.st_ino
+    except FileNotFoundError:
+        return None
+
+
+def load_cached_profile(path):
+    path = Path(path).resolve()
+    with _profile_lock:
+        signature = (file_signature(path), file_signature(review_path(path)))
+        cached = _profile_cache.get(str(path))
+        if cached and cached[0] == signature:
+            return deepcopy(cached[1])
+        try:
+            profile = FriendProfile.from_dict(json.loads(path.read_text(encoding="utf-8"))) if signature[0] else None
+            if profile and profile.analysis:
+                profile.analysis = reviewed_model(profile.analysis, load_reviews(path))
+        except (OSError, ValueError, TypeError, AttributeError):
+            profile = None
+        _profile_cache[str(path)] = (signature, profile)
+        return deepcopy(profile)
 
 
 class StyleContextBuilder:
@@ -25,6 +58,9 @@ class StyleContextBuilder:
     PARTICLES = ("哈", "啊", "呢", "吧", "嘛", "哦", "嗯", "呗", "咯", "呀", "哇")
     MIN_MSG_LEN = 2
     MAX_SAMPLE_LEN = 100
+
+    def __init__(self, storage_dir=None):
+        self.storage_dir = Path(storage_dir) if storage_dir else Path(__file__).resolve().parents[1] / "storage"
 
     def build(
         self,
@@ -50,7 +86,7 @@ class StyleContextBuilder:
         friend_voice = self._analyze_side(theirs, {}, role="friend")
 
         friend_card = self._build_friend_card(
-            friend_name, profile, friend_meta, friend_voice, memories
+            friend_name, None if profile and profile.analysis else profile, friend_meta, friend_voice, None
         )
 
         return {
@@ -58,6 +94,7 @@ class StyleContextBuilder:
             "friend_card": friend_card,
             "user_voice": user_voice,
             "friend_voice": friend_voice,
+            "profile_model": profile.analysis if profile else {},
         }
 
     # ========== 好友身份卡 ==========
@@ -238,14 +275,10 @@ class StyleContextBuilder:
                 theirs.append(m)
         return mine, theirs
 
-    @staticmethod
-    def _load_profile(friend_id: str, friend_name: str) -> FriendProfile | None:
+    def _load_profile(self, friend_id: str, friend_name: str) -> FriendProfile | None:
         if not friend_id:
             return None
-        try:
-            return ProfileBuilder(friend_id, friend_name).profile
-        except Exception:
-            return None
+        return load_cached_profile(self.storage_dir / "profiles" / f"{friend_id}.json")
 
 
 if __name__ == "__main__":

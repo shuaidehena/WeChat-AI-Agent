@@ -23,14 +23,14 @@ if sys.platform == "win32":
 class UnreadDetector:
     """未读消息检测器"""
 
-    # 未读角标通常在头像右缘，比整列头像区更窄
-    RED_DOT_X1, RED_DOT_X2 = 35, 68
+    # Full sidebar includes the navigation rail. At 150% the avatar ends at x=159.
+    RED_DOT_X1, RED_DOT_X2 = 146, 175
     RED_R_MIN, RED_G_MAX, RED_B_MAX = 165, 95, 95
     MIN_CONSECUTIVE_ROWS = 3
-    MAX_CONSECUTIVE_ROWS = 22
+    MAX_CONSECUTIVE_ROWS = 32
     MIN_RED_PER_ROW = 2
     MIN_CLUSTER_SIZE = 18
-    MAX_CLUSTER_SIZE = 180
+    MAX_CLUSTER_SIZE = 680
 
     def __init__(self):
         self._capture = ScreenCapture()
@@ -51,7 +51,7 @@ class UnreadDetector:
         if not red_clusters:
             return []
 
-        contacts = self._contact_list.scan()
+        contacts = self._contact_list.scan(image=img)
         if not contacts:
             return []
 
@@ -96,6 +96,9 @@ class UnreadDetector:
     def _find_red_dots(self, image: Image.Image) -> list[dict]:
         """扫描紧凑红色角标（排除预览文字等大面积红色）"""
         try:
+            scale = image.width / 380
+            if scale != 1:
+                image = image.resize((380, max(1, round(image.height / scale))))
             arr = np.array(image, dtype=np.int32)
             strip = arr[:, self.RED_DOT_X1:self.RED_DOT_X2, :]
             r_s, g_s, b_s = strip[:, :, 0], strip[:, :, 1], strip[:, :, 2]
@@ -117,7 +120,7 @@ class UnreadDetector:
                         and self.MIN_CLUSTER_SIZE <= total <= self.MAX_CLUSTER_SIZE
                     ):
                         clusters.append({
-                            "y": float((start + i) / 2),
+                            "y": (start + i) * scale / 2,
                             "size": total,
                             "height": height,
                         })

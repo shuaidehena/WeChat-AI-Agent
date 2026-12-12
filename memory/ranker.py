@@ -66,6 +66,11 @@ class MemoryRanker:
         return any(p in q for p in cls.RECALL_PATTERNS)
 
     @classmethod
+    def should_skip_query(cls, query: str) -> bool:
+        q = (query or "").strip()
+        return not cls.is_recall_query(q) and (len(q) < 3 or q.casefold() in {v.casefold() for v in cls.SHORT_SKIP})
+
+    @classmethod
     def rank(cls, query: str, memories: list[dict]) -> list[str]:
         """对候选记忆评分并过滤"""
         if not memories:
@@ -74,7 +79,7 @@ class MemoryRanker:
         q = query.strip()
         is_recall = cls.is_recall_query(q)
 
-        if not is_recall and (len(q) < 3 or q in cls.SHORT_SKIP):
+        if cls.should_skip_query(q):
             return []
 
         min_score = cls.RECALL_MIN_SCORE if is_recall else cls.MIN_SCORE

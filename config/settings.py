@@ -16,6 +16,15 @@ import json
 # 自动加载可视化选择器保存的坐标
 # ============================================================
 
+def valid_message_region(region, width, height):
+    """Reject whole-window selections that leave no sidebar, title or input."""
+    return (width > 0 and height > 0
+            and max(120, width * .08) <= region["left"] < region["right"] <= width
+            and 30 <= region["top"] < region["bottom"] <= height - 50
+            and region["right"] - region["left"] >= 160
+            and region["bottom"] - region["top"] >= 80)
+
+
 def _load_chat_region():
     """尝试从 chat_region.json 加载坐标，不存在则使用默认值"""
     config_dir = os.path.dirname(os.path.abspath(__file__))
@@ -32,6 +41,10 @@ def _load_chat_region():
                 raise ValueError("left/top 不能为负数")
             if values["right"] <= values["left"] or values["bottom"] <= values["top"]:
                 raise ValueError("right/bottom 必须大于 left/top")
+            if data.get("window_size"):
+                width, height = map(int, data["window_size"].lower().split("x"))
+                if not valid_message_region(values, width, height):
+                    raise ValueError("请只框选消息气泡区域，排除侧栏、标题和输入框")
             return values
         except (json.JSONDecodeError, KeyError, TypeError, ValueError) as e:
             print(f"坐标文件读取失败: {e}，使用默认值")
@@ -66,7 +79,7 @@ TITLE_REGION = {
     "left": CHAT_REGION["left"],
     "top": 0,
     "right": CHAT_REGION["right"],
-    "bottom": 55,
+    "bottom": CHAT_REGION["top"],
 }
 
 # ============================================================
@@ -92,9 +105,9 @@ WECHAT_WINDOW_TITLE = "微信"
 
 SIDEBAR_REGION = {
     "left": 0,
-    "top": 50,
+    "top": min(50, CHAT_REGION["top"]),
     "right": CHAT_REGION["left"],
-    "bottom": CHAT_REGION["bottom"] + 100,  # 比聊天区长一点
+    "bottom": CHAT_REGION["bottom"] + 50,
 }
 
 # 未读红点检测阈值（微信红点颜色: R很高, G/B很低，约 #FA5151）

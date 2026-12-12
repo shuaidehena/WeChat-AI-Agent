@@ -13,6 +13,9 @@
 
 import sys
 import time
+import os
+import hashlib
+from copy import deepcopy
 from typing import Iterator, Optional
 
 if sys.platform == "win32":
@@ -20,6 +23,7 @@ if sys.platform == "win32":
 
 # 项目模块
 from wechat.window import WeChatWindow
+from wechat.native_chat import read_messages, read_title
 from wechat.screenshot import ScreenCapture
 from wechat.ocr import OCRReader
 from parser.bubble_parser import BubbleParser
@@ -53,6 +57,15 @@ class MessageListener:
 
         self._window_rect = None
         self.chat_partner: str = ""   # 当前聊天对象名称
+        self.source = ""
+        self.read_error = ""
+        self.reset_frame_cache()
+
+    def reset_frame_cache(self):
+        """Invalidate snapshots after a contact switch or capture failure."""
+        self._frame_key = None
+        self._frame_digest = None
+        self._frame_messages = []
 
     # ========== 主循环 ==========
 
@@ -104,13 +117,20 @@ class MessageListener:
     def refresh_chat_partner(self, allow_stale: bool = True) -> str:
         """读取标题栏，更新并返回当前聊天对象名称"""
         try:
-            if not self._wechat.is_running():
-                return self.chat_partner or ""
+            if not self._wechat.ensure_connected():
+                self.reset_frame_cache()
+                return (self.chat_partner or "") if allow_stale else ""
 
-            self._wechat.activate()
-            self._window_rect = self._wechat.get_rectangle()
-            name = self._read_title()
+            name = read_title(self._wechat)
+            if not name:
+                if not self._wechat.activate():
+                    self.reset_frame_cache()
+                    return (self.chat_partner or "") if allow_stale else ""
+                self._window_rect = self._wechat.get_rectangle()
+                name = self._read_title()
             if name:
+                if name != self.chat_partner:
+                    self.reset_frame_cache()
                 self.chat_partner = name
             elif allow_stale and self.chat_partner:
                 print(f"  ⚠️ 标题栏 OCR 无效，沿用上次联系人: {self.chat_partner}")
@@ -130,43 +150,74 @@ class MessageListener:
         Returns:
             list[Message]: 当前屏幕上的所有消息（sender 已映射为真实名称）
         """
+        self.read_error = ""
         try:
-            if not self._wechat.is_running():
+            if not self._wechat.ensure_connected():
+                self.reset_frame_cache()
+                self.read_error = "微信窗口已断开，正在重连"
                 print("⚠️ 微信窗口未找到，等待...")
                 return []
 
-            self._wechat.activate()
+            native = read_messages(self._wechat, lock_partner)
+            if native is not None:
+                self.reset_frame_cache()
+                title, messages = native
+                self.source = "微信控件"
+                if not title:
+                    self.chat_partner = ""
+                    self.read_error = "聊天标题变化或无法确认，已跳过本次读取"
+                    return []
+                self.chat_partner = title
+                return messages
+
+            self.source = "截图识别"
+            if not self._wechat.activate():
+                self.reset_frame_cache()
+                self.read_error = "无法读取微信控件，请将微信切到前台"
+                return []
             self._window_rect = self._wechat.get_rectangle()
 
             # ---- 标题栏 OCR → 获取聊天对象名 ----
             if lock_partner:
+                if getattr(self._wechat, "_window", None) and self._read_title() != lock_partner:
+                    self.read_error = "截图标题与当前联系人不一致，已跳过本次读取"
+                    self.reset_frame_cache()
+                    return []
                 self.chat_partner = lock_partner
             else:
                 title_name = self._read_title()
                 if title_name:
                     self.chat_partner = title_name
+                else:
+                    # No verified title: do not attribute a new frame to a stale name.
+                    self.reset_frame_cache()
+                    return []
 
             # ---- 聊天区域截图 ----
             chat_abs = ScreenCapture.get_absolute_region(
                 self._window_rect, CHAT_REGION
             )
             chat_img = self._capture.capture(chat_abs)
-            self._capture.save(
-                f"{SCREENSHOT_DIR}/{SCREENSHOT_FILENAME}", chat_img
-            )
+            key = (lock_partner or self.chat_partner, chat_img.size)
+            if key != self._frame_key:
+                self.reset_frame_cache()
+            digest = hashlib.sha1(chat_img.convert("L").resize((96, 64)).tobytes()).digest()
+            chat_width = chat_img.width
+            if self._parser is None or self._parser.chat_width != chat_width:
+                self._parser = BubbleParser(chat_width=chat_width)
+            if os.getenv("WECHAT_SAVE_DEBUG_SCREENSHOT", "0") == "1":
+                self._capture.save(f"{SCREENSHOT_DIR}/{SCREENSHOT_FILENAME}", chat_img)
+            if key == self._frame_key and digest == self._frame_digest:
+                return deepcopy(self._frame_messages)
 
             # ---- OCR 含坐标 ----
-            ocr_raw = self._ocr.recognize_with_boxes(
-                f"{SCREENSHOT_DIR}/{SCREENSHOT_FILENAME}"
-            )
-            if not ocr_raw:
+            ocr_raw = self._ocr.recognize_with_boxes_image(chat_img)
+            if getattr(self._ocr, "last_error", None) is not None:
+                self.reset_frame_cache()
+                self.read_error = "截图文字识别失败，请检查聊天区域"
                 return []
 
             # ---- BubbleParser（传截图用于颜色识别）----
-            if self._parser is None:
-                chat_width = chat_abs[2] - chat_abs[0]
-                self._parser = BubbleParser(chat_width=chat_width)
-
             messages = self._parser.parse(ocr_raw, screenshot=chat_img)
 
             # ---- 映射 sender 名称 ----
@@ -176,9 +227,14 @@ class MessageListener:
                 elif msg.sender == "me":
                     msg.sender = "我"
 
+            self._frame_key = key
+            self._frame_digest = digest
+            self._frame_messages = deepcopy(messages)
             return messages
 
         except Exception as e:
+            self.reset_frame_cache()
+            self.read_error = f"{type(e).__name__}，微信消息读取失败"
             print(f"⚠️ 轮询异常: {e}")
             return []
 
@@ -186,11 +242,11 @@ class MessageListener:
         """单次轮询；lock_partner 用于身份已确认后锁定当前好友"""
         return self._poll(lock_partner=lock_partner)
 
-    def diff_messages(self, friend_id: str, messages: list) -> list:
+    def diff_messages(self, friend_id: str, messages: list, *, allow_initial_latest: bool = False) -> list:
         """对已有消息列表做增量 diff"""
         if not friend_id:
             return []
-        return self._tracker.diff(friend_id, messages)
+        return self._tracker.diff(friend_id, messages, allow_initial_latest=allow_initial_latest)
 
     def poll_new_messages(self, friend_id: str) -> tuple[list, list]:
         """
@@ -229,7 +285,7 @@ class MessageListener:
 
             candidates = [
                 t.strip() for t in title_texts
-                if 2 <= len(t.strip()) <= 30
+                if 1 <= len(t.strip()) <= 30
             ]
             return pick_valid_title(candidates)
         except Exception:

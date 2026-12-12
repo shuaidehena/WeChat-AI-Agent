@@ -80,6 +80,16 @@ class ExampleSelector:
         return True
 
     @staticmethod
+    def _same_conversation(left, right):
+        for key in ("friend_id", "source", "file", "source_file", "file_path"):
+            if (left.get(key) or right.get(key)) and left.get(key) != right.get(key):
+                return False
+        a, b = left.get("source_id", ""), right.get("source_id", "")
+        if a or b:
+            return bool(a and b) and a.rsplit(":", 1)[0] == b.rsplit(":", 1)[0]
+        return True
+
+    @staticmethod
     def _extract_pairs(history: list[dict]) -> list[tuple[str, str]]:
         """遍历历史，friend 消息后紧跟 me 消息 → 问答对"""
         selector = ExampleSelector()
@@ -94,6 +104,8 @@ class ExampleSelector:
             # 找下一条 me 回复
             for j in range(i + 1, min(i + 4, len(history))):
                 nxt = history[j]
+                if not ExampleSelector._same_conversation(msg, nxt):
+                    break
                 if nxt.get("sender") in ("me", "我"):
                     answer = str(nxt.get("text") or nxt.get("content", "")).strip()
                     if answer:

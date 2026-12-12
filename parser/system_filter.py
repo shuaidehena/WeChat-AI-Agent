@@ -31,9 +31,11 @@ class SystemMessageFilter:
 
     # 纯噪音（OCR 碎片）
     RE_NOISE = re.compile(
-        r"^[\d\.KkMmWw万\s]+$"
+        r'^[0-9]+["″”]$'
         r"|^[\(\)（）\[\]【】{}/\\\-—|•·,，。.、:：;；!！?？]+$"
     )
+
+    EXACT_UI_TOKENS = frozenset({"复制", "放大阅读", "转发", "收藏", "多选"})
 
     SYSTEM_KEYWORDS = (
         "撤回了一条消息",
@@ -48,11 +50,6 @@ class SystemMessageFilter:
         "微信红包",
         "拍了拍",
         "@所有人",
-        "复制",
-        "放大阅读",
-        "转发",
-        "收藏",
-        "多选",
         "GMT+08:00",
         "中国标准时间",
         "以下是新消息",
@@ -176,6 +173,8 @@ class SystemMessageFilter:
         return False
 
     def _is_system_message(self, text: str) -> bool:
+        if text in self.EXACT_UI_TOKENS:
+            return True
         for tag in self.SYSTEM_TAGS:
             if tag in text:
                 return True

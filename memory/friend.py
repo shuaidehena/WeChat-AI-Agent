@@ -8,6 +8,7 @@ import os
 import sys
 from datetime import datetime
 from utils.atomic_io import write_json_atomic
+from utils.friend_meta import resolve_friend_meta
 
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -33,7 +34,17 @@ class FriendMemory:
     def __init__(self, filepath: str = "storage/friends.json"):
         self.filepath = filepath
         self._data: dict = {}
+        self._signature = None
         self.load()
+
+    def _refresh(self):
+        try:
+            stat = os.stat(self.filepath)
+        except FileNotFoundError:
+            self._data, self._signature = {}, None
+            return
+        if (stat.st_mtime_ns, stat.st_size, stat.st_ino) != self._signature:
+            self.load()
 
     def load(self) -> dict:
         """从文件加载好友信息"""
@@ -45,6 +56,8 @@ class FriendMemory:
         try:
             with open(self.filepath, "r", encoding="utf-8") as f:
                 self._data = json.load(f)
+                stat = os.fstat(f.fileno())
+                self._signature = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
             print(f"👥 好友信息已加载: {len(self._data)} 位好友")
         except (json.JSONDecodeError, IOError) as e:
             print(f"⚠️ 好友信息读取失败: {e}")
@@ -67,6 +80,12 @@ class FriendMemory:
                    tags: list = None, notes: list = None,
                    friend_id: str = "") -> bool:
         """新增好友或更新已有好友"""
+        self._refresh()
+        if friend_id and name not in self._data:
+            previous = next((entry for entry in self._data.values() if entry.get("friend_id") == friend_id), None)
+            if previous:
+                # A new display name should not erase the existing owner's notes.
+                return True
         if name in self._data:
             print(f"⚠️ 好友 '{name}' 已存在，将更新信息")
 
@@ -87,6 +106,7 @@ class FriendMemory:
 
     def get_friend_id(self, name: str) -> str | None:
         """获取好友的英文 friend_id"""
+        self._refresh()
         friend = self._data.get(name)
         if not friend:
             return None
@@ -103,6 +123,7 @@ class FriendMemory:
         Returns:
             bool: 是否成功
         """
+        self._refresh()
         if name not in self._data:
             # 自动创建好友
             self._data[name] = {
@@ -115,7 +136,7 @@ class FriendMemory:
         self._data[name]["notes"].append(note)
         return self.save()
 
-    def get_friend(self, name: str) -> dict | None:
+    def get_friend(self, name: str, friend_id: str = "") -> dict | None:
         """
         查询好友信息
 
@@ -125,10 +146,12 @@ class FriendMemory:
         Returns:
             dict: 好友信息，不存在返回 None
         """
-        return self._data.get(name)
+        self._refresh()
+        return resolve_friend_meta(self._data, friend_id, name) or None
 
     def get_all_friends(self) -> dict:
         """返回所有好友信息"""
+        self._refresh()
         return self._data.copy()
 
     def get_friend_tags(self, name: str) -> list:

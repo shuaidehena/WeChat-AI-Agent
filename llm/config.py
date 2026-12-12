@@ -7,6 +7,7 @@ LLM 配置
 
 import os
 import sys
+import threading
 
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -56,7 +57,7 @@ class TaskConfig:
     """单个任务的 LLM 配置"""
 
     __slots__ = ("task", "provider", "api_key", "base_url", "model", "gateway_token",
-                 "max_tokens", "temperature", "timeout")
+                 "max_tokens", "temperature", "timeout", "profile_timeout")
 
     def __init__(
         self,
@@ -69,6 +70,7 @@ class TaskConfig:
         max_tokens: int = 1024,
         temperature: float = 0.7,
         timeout: int = 30,
+        profile_timeout: int | None = None,
     ):
         self.task = task
         self.provider = provider
@@ -79,6 +81,7 @@ class TaskConfig:
         self.max_tokens = max_tokens
         self.temperature = temperature
         self.timeout = timeout
+        self.profile_timeout = profile_timeout if profile_timeout is not None else min(timeout, 30)
 
     def is_configured(self) -> bool:
         return bool(self.api_key and self.api_key not in ("", "your_api_key_here"))
@@ -91,6 +94,10 @@ class TaskConfig:
                 f"{PROVIDER_PRESETS.get(self.provider, {}).get('env_key', 'API_KEY')}"
             )
         return None
+
+
+_dotenv_values = {}
+_dotenv_lock = threading.RLock()
 
 
 class LLMConfig:
@@ -112,6 +119,17 @@ class LLMConfig:
         self.max_tokens = chat.max_tokens
         self.temperature = chat.temperature
         self.timeout = chat.timeout
+
+    def reload(self):
+        """Refresh file-provided values while retaining explicit environment overrides."""
+        with _dotenv_lock:
+            for key, old in list(_dotenv_values.items()):
+                if os.environ.get(key) == old:
+                    os.environ.pop(key, None)
+            _dotenv_values.clear()
+            refreshed = type(self)()
+            self.__dict__.update(refreshed.__dict__)
+        return self
 
     def get(self, task: str = "chat") -> TaskConfig:
         return self._tasks.get(task, self._tasks["chat"])
@@ -174,6 +192,8 @@ class LLMConfig:
             timeout=self._env_number(
                 "LLM_TIMEOUT", None, 30, int, 1, 300,
             ),
+            profile_timeout=(self._env_number("LLM_PROFILE_TIMEOUT", None, 30, int, 1, 300)
+                             if task == "profile" and os.getenv("LLM_PROFILE_TIMEOUT") else None),
         )
 
     @staticmethod
@@ -211,6 +231,7 @@ class LLMConfig:
                         value = value.strip().strip('"').strip("'")
                         if key not in os.environ:
                             os.environ[key] = value
+                            _dotenv_values[key] = value
         except IOError:
             pass
 

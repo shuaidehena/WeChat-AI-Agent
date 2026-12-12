@@ -31,8 +31,10 @@ class ContextGuard:
     @staticmethod
     def verify_memory(friend_id: str, memory_friend_id: str) -> bool:
         """验证记忆属于当前好友"""
-        if not friend_id or not memory_friend_id:
-            return True
+        if not ContextGuard.require_friend_id(friend_id, "memory"):
+            return False
+        if not ContextGuard.require_friend_id(memory_friend_id, "memory"):
+            return False
         if friend_id != memory_friend_id:
             print(f"🛑 [Guard] 记忆隔离: {friend_id} 试图访问 {memory_friend_id} 的记忆")
             return False
@@ -63,7 +65,7 @@ class ContextGuard:
     @staticmethod
     def require_friend_id(friend_id: str, operation: str = "操作") -> bool:
         """friend_id 必须非空且不能包含路径字符。"""
-        if not friend_id or not ContextGuard.FRIEND_ID_RE.fullmatch(friend_id):
+        if not isinstance(friend_id, str) or not ContextGuard.FRIEND_ID_RE.fullmatch(friend_id):
             print(f"🛑 [Guard] {operation} 的 friend_id 无效，已中止")
             return False
         return True

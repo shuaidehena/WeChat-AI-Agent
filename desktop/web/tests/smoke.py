@@ -50,6 +50,7 @@ def main():
     task = dict(id='t1', operation='friend_profile', status='completed', started_at='2026-12-12 09:20', seconds=3.5,
                 stages=[dict(stage='history', text='读取聊天历史', seconds=.4), dict(stage='model', text='模型归纳', seconds=2.8), dict(stage='save', text='保存画像', seconds=.3)])
     calls, errors, trash = [], [], []
+    profile_job = {}
     contacts[0].update(history_version="1-123", duplicates=[dict(id="bob", name="旧备注", count=936, latest="2026-12-10")])
     meta = dict(relation='好友',tags=['设计'],notes='周末常见面')
     def mock(route):
@@ -67,7 +68,13 @@ def main():
             trash.append(dict(trash_id='fixture',friend_id='alice',display_name='林知夏',message_count=2168,contact=contacts.pop(0)))
             result=dict(ok=True)
         elif path=='/api/health': result=health
-        elif path=='/api/tasks': result=dict(tasks=[task],active={'agent':None,'job':None,'draft':None},logs=[dict(data=dict(text='本地服务已就绪',level='info'),ts='2026-12-12 09:20')])
+        elif path=='/api/tasks':
+            current = [task, profile_job] if profile_job else [task]
+            result=dict(tasks=current,active={'agent':None,'job':profile_job or None,'draft':None},logs=[dict(data=dict(text='本地服务已就绪',level='info'),ts='2026-12-12 09:20')])
+        elif path=='/api/tasks/stop':
+            if body.get('task_id')=='progress':
+                profile_job.clear()
+            result=dict(ok=True)
         elif path=='/api/agent/state': result=agent
         elif path=='/api/agent/start': agent.update(running=True,auto_send=body['send'],state='RUNNING'); result=dict(ok=True)
         elif path=='/api/agent/pause': agent.update(state='PAUSED'); result=dict(ok=True)
@@ -191,8 +198,14 @@ def main():
         page.evaluate("emit({type:'extract_result',slot:'job',data:{friend_id:'alice',display_name:'林知夏',message_count:2168}})");expect(page.locator('#extract-result')).to_contain_text('2,168')
         page.keyboard.press('Alt+5');page.locator('[name="name"]').fill('测试身份');page.locator('#identity-form [type="submit"]').click();page.locator('[data-action="prompt"]').click();expect(page.locator('dialog')).to_contain_text('产品设计师');page.keyboard.press('Escape')
         expect(page.locator('#profile-body')).to_contain_text('常用表达')
-        page.evaluate("emit({type:'task_updated',slot:'job',data:{task:{id:'progress',slot:'job',operation:'personal_profile',started_at:new Date().toISOString(),status:'running'}}})")
-        page.evaluate("emit({type:'stage',slot:'job',data:{stage:'model',text:'分析本人消息 2/5'}})")
+        profile_job.update(id='progress',slot='job',operation='personal_profile',status='running',
+                           started_at=page.evaluate("new Date().toISOString()"),stage_text='分析本人消息 2/5')
+        with page.expect_response('**/api/tasks'):
+            page.evaluate("""job => {
+                emit({type:'task_updated',slot:'job',data:{task:{...job,stage_text:'准备分析'}}});
+                emit({type:'stage',slot:'job',data:{stage:'model',text:job.stage_text}});
+            }""", profile_job)
+            expect(page.locator('[data-profile-progress]')).to_contain_text('分析本人消息 2/5')
         expect(page.locator('[data-profile-progress]')).to_contain_text('分析本人消息 2/5')
         page.locator('[data-action="stop-profile"]').click()
         expect(page.locator('[data-action="generate"]')).to_be_enabled()

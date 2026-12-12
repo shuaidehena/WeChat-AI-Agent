@@ -176,7 +176,9 @@ function chrome() {
     ? `<div class="job-mini"><div class="between"><span class="ellipsis">${e(taskLabel(active))}</span><i class="dot good"></i></div><div class="muted small ellipsis">${e(active.stage_text || active.stage || "正在执行，可继续浏览")}</div><div class="bar-track indeterminate"><i></i></div></div>`
     : "";
 }
+let taskRevision = 0;
 async function refreshShared() {
+  const revision = ++taskRevision;
   const results = await Promise.allSettled([
     api("/api/bootstrap"),
     api("/api/contacts"),
@@ -197,7 +199,8 @@ async function refreshShared() {
   }
   if (results[1].status === "fulfilled")
     state.contacts = results[1].value.contacts || [];
-  if (results[2].status === "fulfilled") {
+  // A response requested before a newer stage event can erase live progress.
+  if (results[2].status === "fulfilled" && revision === taskRevision) {
     const t = results[2].value,
       previous = state.tasks;
     state.contactChoices = t.contact_choices || {};
@@ -425,6 +428,7 @@ function onEvent(event) {
   )
     state.extractResult = d;
   if (type === "task_updated" && d.task) {
+    taskRevision++;
     const task = d.task,
       previous = state.tasks.find((t) => t.id === task.id);
     if (task.status === "completed" && previous?.status !== "completed" &&
@@ -448,6 +452,7 @@ function onEvent(event) {
       state.active.push(merged);
   }
   if (type === "stage" || type === "stage_done") {
+    taskRevision++;
     const active = list(state.active).filter(Boolean);
     let task = active.find((t) => t.slot === slot);
     if (!task) {
